@@ -18,7 +18,8 @@
     />
     <link
       rel="icon"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23f25320'/%3E%3Cpath d='m20 16 16 16-16 16m16-32 16 16-16 16' fill='none' stroke='%23171715' stroke-width='7'/%3E%3C/svg%3E"
+      type="image/svg+xml"
+      href="/assets/reship-icon.svg"
     />
   </head>
   <body>
@@ -49,65 +50,97 @@
       <div class="vignette" aria-hidden="true"></div>
       <h1 class="sr-only">Reship your project. $5 per reviewed hour. Review and fulfillment within 7 days.</h1>
       <div class="painted-wordmark" aria-label="Reship">reship</div>
-      <div class="corner-note">A HACK CLUB PROGRAM</div>
+      <div class="corner-note">
+        <a class="corner-flag" href="https://hackclub.com" target="_blank" rel="noopener"
+          ><img src="https://assets.hackclub.com/flag-standalone.svg" alt="Hack Club" width="84" height="29"
+        /></a>
+        <span class="corner-text"
+          >A HACK CLUB PROGRAM<button type="button" class="corner-faq" popovertarget="bounty-faq" aria-keyshortcuts="?">Alternative to the Fulfillment Bounty</button></span
+        >
+      </div>
       <button
         class="peel-control"
         id="peel"
         aria-label="Pull to open the parcel"
+        aria-keyshortcuts="Enter Space"
       >
         <span>PULL TO OPEN</span
         ><svg aria-hidden="true"><use href="#arrow" /></svg>
       </button>
+      <p class="key-hint" aria-hidden="true"><kbd class="kbd-glyph" aria-hidden="true"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M9.75 1.75v3.5a2 2 0 0 1-2 2h-5.5M5 4.5 2.25 7.25 5 10" /></svg></kbd> opens the box</p>
       <div class="guarantee-label">
         <strong>7 DAYS</strong><span>Review + fulfillment</span
         ><small>FROM SUBMISSION TO RESHIP</small>
       </div>
+      <p class="pitch">
+        <span>Tired of waiting for <u>long queues</u> or <u>fulfillment</u>?</span>
+        <strong><u>Guaranteed</u> fulfillment in <mark>7 days</mark></strong>
+      </p>
       <a class="pill dithered" id="pill" href="/auth/login">
         <span class="pill-label" id="pill-label">Log in with Hack Club</span>
         <span class="pill-go" aria-hidden="true"><svg><use href="#arrow" /></svg></span>
       </a>
-      <section class="desk" id="desk" aria-label="Dashboard" hidden>
+      <section class="desk" id="desk" aria-label="Reship" data-view="flow" hidden>
         <header class="desk-bar">
-          <span class="desk-mark">reship</span>
+          <img class="desk-mark" src="/assets/reship-logo.svg" alt="Reship" width="85" height="34" />
           <div class="desk-user" data-when="in">
-            <span class="desk-avatar" id="avatar" aria-hidden="true"></span>
             <span id="user-name"></span>
             <form method="post" action="/auth/logout">
               <button type="submit" class="desk-ghost">Log out</button>
             </form>
           </div>
+          <a class="desk-ghost" data-when="out" href="/auth/login">Log in</a>
+          <button type="button" class="desk-ghost desk-reset" id="start-over" aria-keyshortcuts="R" hidden>
+            <svg aria-hidden="true" viewBox="0 0 16 16"><path d="M3.5 8a4.5 4.5 0 1 0 1.32-3.18" /><path d="M3.5 2.5v2.82h2.82" /></svg>
+            <span>Start over</span><kbd aria-hidden="true">R</kbd>
+          </button>
+          <button type="button" class="desk-ghost desk-gold" id="to-dashboard" hidden>Dashboard</button>
           <button type="button" class="desk-ghost" id="close-box">Close the box</button>
+          <button type="button" class="desk-ghost desk-sound sound-toggle-btn" aria-pressed="true" aria-keyshortcuts="M">
+            <svg aria-hidden="true"><use href="#speaker" /></svg><span class="sr-only">Sound</span>
+          </button>
         </header>
-        <div class="desk-body" data-when="in">
-          <div class="desk-hello">
-            <h1 id="greeting" tabindex="-1">Hey there.</h1>
-            <p>Stuck waiting on another program? Bring the project here. $5 per reviewed hour toward what you want, reviewed and fulfilled within 7 days.</p>
-          </div>
-          <div class="desk-grid">
-            <article class="sheet dithered">
-              <h2>Your reships</h2>
-              <p>Nothing in transit yet. Your first reship will show up here with its review and fulfillment status.</p>
-              <button type="button" class="desk-cta" disabled>Start a reship <span>soon</span></button>
-            </article>
-            <aside class="sheet sheet-facts dithered">
-              <h2>How it works</h2>
-              <ol>
-                <li><strong>$5</strong><span>per reviewed hour, toward what you want</span></li>
-                <li><strong>7 days</strong><span>review + fulfillment, from submission</span></li>
-                <li><strong>1 project</strong><span>the one you already built</span></li>
-              </ol>
-            </aside>
-          </div>
+
+        <!-- Explanations, questions and the shipping label: one modal at a time. -->
+        <div class="desk-view flow">
+          <article class="modal paper" id="modal" role="dialog" aria-labelledby="modal-title"></article>
         </div>
-        <div class="desk-body desk-out" data-when="out">
-          <article class="sheet dithered">
-            <h1 tabindex="-1">Sign in to see<br />your reships.</h1>
-            <p>Reship uses your Hack Club account. $5 per reviewed hour toward what you want, reviewed and fulfilled within 7 days.</p>
-            <a class="desk-cta" href="/auth/login">Log in with Hack Club <svg aria-hidden="true"><use href="#arrow" /></svg></a>
-          </article>
+
+        <!-- Signed in: your reships. -->
+        <div class="desk-view home">
+          <div class="home-head">
+            <h1 id="greeting" tabindex="-1">Hey there.</h1>
+            <button type="button" class="desk-cta" data-action="new" aria-keyshortcuts="N">New reship <svg aria-hidden="true"><use href="#arrow" /></svg><kbd aria-hidden="true">N</kbd></button>
+          </div>
+          <div class="reship-list" id="reship-list"></div>
         </div>
       </section>
-      <button class="sound-toggle" id="sound-toggle" type="button" aria-pressed="true">
+      <footer class="site-footer">
+        <a href="https://hackclub.com/privacy-and-terms#hack-club-standard-terms-and-conditions" target="_blank" rel="noopener">Terms</a>
+        <a href="https://hackclub.com/privacy-and-terms#hack-club-privacy-notice" target="_blank" rel="noopener">Privacy</a>
+        <a href="https://security.hackclub.com" target="_blank" rel="noopener">Security</a>
+        <span class="footer-bounty">
+          <a href="https://forms.hackclub.com/bounty" target="_blank" rel="noopener">Fulfillment Bounty</a
+          ><button type="button" class="footer-q" popovertarget="bounty-faq" aria-label="How is this different from the Fulfillment Bounty?">?</button>
+        </span>
+      </footer>
+      <div class="bounty-faq paper" id="bounty-faq" popover>
+        <h2>How is this different from the Fulfillment Bounty?</h2>
+        <p>
+          The <a href="https://forms.hackclub.com/bounty" target="_blank" rel="noopener">Fulfillment Bounty</a> is
+          operated by Hack Club HQ as a last resort for programs which refuse to fulfill, and takes months to
+          conclude. It has multiple requirements before it can be activated.
+        </p>
+        <p>
+          Reship is simpler. Disappointed with a long review time? Tired of waiting on fulfillment? Cancel your
+          ship and put it here for a guaranteed solve within 7 days.
+        </p>
+        <div class="bounty-faq-foot">
+          <span class="bounty-faq-keys" aria-hidden="true"><kbd>Esc</kbd> closes</span>
+          <button type="button" class="bounty-faq-close" popovertarget="bounty-faq" popovertargetaction="hide" aria-keyshortcuts="Enter Escape" autofocus>Got it <kbd class="kbd-glyph" aria-hidden="true"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M9.75 1.75v3.5a2 2 0 0 1-2 2h-5.5M5 4.5 2.25 7.25 5 10" /></svg></kbd></button>
+        </div>
+      </div>
+      <button class="sound-toggle sound-toggle-btn" id="sound-toggle" type="button" aria-pressed="true" aria-keyshortcuts="M">
         <svg aria-hidden="true"><use href="#speaker" /></svg
         ><span class="sr-only">Sound</span>
       </button>

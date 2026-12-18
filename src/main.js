@@ -1,12 +1,14 @@
 import "./style.css";
 import { sound } from "./sound.js";
+import { createDesk } from "./desk.js";
+import { installDither } from "./dither.js";
+import { bindStickers } from "./stickers.js";
 
 const parcel = document.querySelector("#parcel");
 const peel = document.querySelector("#peel");
 const pill = document.querySelector("#pill");
 const pillLabel = document.querySelector("#pill-label");
 const desk = document.querySelector("#desk");
-const soundToggle = document.querySelector("#sound-toggle");
 const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const DURATION = 2600;
 const INTRO_SECONDS = 1.8;
@@ -23,19 +25,8 @@ let scene = null,
   dragProgress = 0,
   lastGrain = 0;
 
-// ---------- Dither texture for DOM surfaces (4×4 Bayer, 2px cells) ----------
-{
-  const c = document.createElement("canvas");
-  c.width = c.height = 8;
-  const g = c.getContext("2d");
-  const m = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
-  for (let i = 0; i < 16; i++) {
-    const v = Math.round((m[i] / 15) * 255);
-    g.fillStyle = `rgb(${v},${v},${v})`;
-    g.fillRect((i % 4) * 2, Math.floor(i / 4) * 2, 2, 2);
-  }
-  document.documentElement.style.setProperty("--dither", `url(${c.toDataURL()})`);
-}
+// ---------- Dither layers for DOM surfaces ----------
+installDither();
 
 // ---------- Session ----------
 const signedIn = (async () => {
@@ -49,26 +40,58 @@ const signedIn = (async () => {
   if (user) {
     pill.href = "/dashboard";
     pillLabel.textContent = "Open dashboard";
-    const first = (user.nickname || user.name || "").split(" ")[0];
-    document.querySelector("#greeting").textContent = first ? `Hey, ${first}.` : "Hey there.";
     document.querySelector("#user-name").textContent = user.name;
-    document.querySelector("#avatar").textContent = (first || "?").slice(0, 1).toUpperCase();
   }
   return !!user;
 })();
 
 // ---------- Sound ----------
+// One toggle on the scene, one in the desk bar; M flips either.
+const soundToggles = document.querySelectorAll(".sound-toggle-btn");
 function syncSoundToggle() {
-  soundToggle.setAttribute("aria-pressed", String(sound.enabled));
-  soundToggle.title = sound.enabled ? "Sound on" : "Sound off";
+  for (const btn of soundToggles) {
+    btn.setAttribute("aria-pressed", String(sound.enabled));
+    btn.title = sound.enabled ? "Sound on (M)" : "Sound off (M)";
+  }
 }
-syncSoundToggle();
-soundToggle.addEventListener("click", () => {
+function toggleSound() {
   sound.setEnabled(!sound.enabled);
   syncSoundToggle();
   sound.press();
+}
+syncSoundToggle();
+for (const btn of soundToggles) btn.addEventListener("click", toggleSound);
+const typingIn = (t) => t?.matches?.("input, textarea, select, [contenteditable]");
+addEventListener("keydown", (e) => {
+  if (e.repeat || e.metaKey || e.ctrlKey || e.altKey || typingIn(e.target)) return;
+  if (e.key === "m" || e.key === "M") toggleSound();
 });
 pill.addEventListener("pointerenter", () => sound.hover());
+
+// ---------- Fulfillment Bounty FAQ: a paper slip ----------
+const bountyFaq = document.querySelector("#bounty-faq");
+bountyFaq.addEventListener("toggle", (e) => sound.slip(e.newState === "open"));
+// Keyboard: ? opens the slip, Enter or Esc puts it away. Capture phase so the
+// key never also opens the box, or moves or closes the desk underneath it.
+addEventListener(
+  "keydown",
+  (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey || typingIn(e.target)) return;
+    const open = bountyFaq.matches(":popover-open");
+    if (open && (e.key === "Escape" || (e.key === "Enter" && !e.target.closest?.("a")))) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!e.repeat) bountyFaq.hidePopover();
+    } else if (!open && e.key === "?" && !e.repeat && !parcel.classList.contains("intro")) {
+      e.preventDefault();
+      e.stopPropagation();
+      bountyFaq.showPopover();
+    }
+  },
+  { capture: true },
+);
+for (const el of document.querySelectorAll(".corner-flag, .corner-faq, .footer-q"))
+  el.addEventListener("pointerenter", () => sound.hover());
 
 // ---------- Desk: the dashboard laid on the box floor ----------
 function placeDesk() {
@@ -81,14 +104,69 @@ function placeDesk() {
     height: `${r.height}px`,
   });
 }
-function showDesk() {
+const deskView = createDesk(desk, { getUser: () => user, onLayout: placeDesk, onEscape: () => close() });
+
+// ---------- Inside the box: the work lamp follows the pointer ----------
+// The scene moves a real spotlight; the dithered pool on the desk tracks it.
+const pool = { x: 0, y: 0, gx: 0, gy: 0, raf: 0, placed: false };
+function stepPool() {
+  pool.raf = 0;
+  const k = reduced ? 1 : 0.14;
+  pool.x += (pool.gx - pool.x) * k;
+  pool.y += (pool.gy - pool.y) * k;
+  // Whole cells only, so the dots never shimmer between pixels.
+  desk.style.setProperty("--pool-x", `${Math.round(pool.x / 2) * 2}px`);
+  desk.style.setProperty("--pool-y", `${Math.round(pool.y / 2) * 2}px`);
+  if (Math.abs(pool.gx - pool.x) + Math.abs(pool.gy - pool.y) > 1) pool.raf = requestAnimationFrame(stepPool);
+}
+function aimAt(x, y) {
+  const r = desk.getBoundingClientRect();
+  if (x == null) {
+    x = r.left + r.width / 2;
+    y = r.top + r.height * 0.46;
+    scene?.aim(null);
+  } else scene?.aim(x, y);
+  pool.gx = x - r.left;
+  pool.gy = y - r.top;
+  if (!pool.placed) {
+    pool.placed = true;
+    pool.x = pool.gx;
+    pool.y = pool.gy;
+  }
+  if (!pool.raf) pool.raf = requestAnimationFrame(stepPool);
+}
+addEventListener("pointermove", (e) => {
+  if (phase === "open" && e.pointerType === "mouse") aimAt(e.clientX, e.clientY);
+});
+document.documentElement.addEventListener("pointerleave", () => phase === "open" && aimAt(null));
+// Touch: the lamp goes where you tap.
+addEventListener("pointerdown", (e) => {
+  if (phase === "open" && e.pointerType !== "mouse") aimAt(e.clientX, e.clientY);
+});
+
+// ---------- Keyboard on the closed box ----------
+// Enter or Space pulls the tape when nothing else has focus.
+addEventListener("keydown", (e) => {
+  if (phase !== "closed" || parcel.classList.contains("intro") || e.repeat) return;
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (document.activeElement !== document.body && document.activeElement !== peel) return;
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    sound.press();
+    open();
+  }
+});
+async function showDesk() {
   if (!desk.hidden) return;
   desk.hidden = false;
   placeDesk();
   requestAnimationFrame(() => parcel.classList.add("desk-open"));
+  await signedIn;
+  deskView.open();
 }
 function hideDesk() {
   parcel.classList.remove("desk-open");
+  deskView.close();
   desk.hidden = true;
 }
 addEventListener("resize", placeDesk);
@@ -116,8 +194,11 @@ async function playIntro() {
 function opened(push) {
   phase = "open";
   showDesk();
+  // Without the 3D room there are no lights to cue the music.
+  if (!scene) sound.music.start(0.4);
+  pool.placed = false;
+  aimAt(null);
   if (push && location.pathname !== "/dashboard" && user) history.pushState({ open: true }, "", "/dashboard");
-  desk.querySelector(user ? "#greeting" : ".desk-out h1")?.focus?.();
 }
 function open({ instant = false, push = true } = {}) {
   if (phase !== "closed") return;
@@ -152,6 +233,7 @@ async function close({ push = true } = {}) {
   if (phase === "closed") return;
   cancelAnimationFrame(timer);
   sound.press();
+  sound.music.stop();
   parcel.classList.add("leaving");
   await new Promise((r) => setTimeout(r, reduced ? 0 : 260));
   hideDesk();
@@ -219,12 +301,19 @@ peel.addEventListener("pointercancel", () => {
 });
 // The grip tab lifts a little when you reach for it.
 function lift(on) {
-  if (phase === "closed" && !drag) scene?.setProgress(on ? 0.035 : 0);
+  if (phase === "closed" && !drag && !stickers.holding) scene?.setProgress(on ? 0.035 : 0);
 }
 peel.addEventListener("pointerenter", () => lift(true));
 peel.addEventListener("pointerleave", () => lift(false));
 peel.addEventListener("focus", () => lift(true));
 peel.addEventListener("blur", () => lift(false));
+
+// ---------- Stickers: peel them off the box and stick them somewhere else ----------
+const stickers = bindStickers(parcel, {
+  scene: () => scene,
+  canPlay: () => !!scene && phase === "closed" && !drag && !parcel.classList.contains("intro"),
+  sound,
+});
 
 // ---------- Scene ----------
 function fallback() {
@@ -242,6 +331,13 @@ async function init() {
       reducedMotion: reduced,
       onFailure: fallback,
       onFrame: placeDesk,
+      onSticker: (event) => event === "stick" && sound.stick(),
+      // Music starts once the tubes are on and fades when the camera leaves.
+      onLights: (on) => {
+        if (!on) return sound.music.stop();
+        sound.lightsOn();
+        sound.music.start();
+      },
     });
     parcel.dataset.render = "webgl";
     if (import.meta.env.DEV) window.__reshipScene = scene;

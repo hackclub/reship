@@ -1,7 +1,9 @@
 // Reship server: serves the built site, signs people in with Hack Club Auth
 // (OpenID Connect, authorization-code flow) and guards the dashboard.
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { join, normalize } from "node:path";
+import { mkdirSync } from "node:fs";
+import { Database } from "bun:sqlite";
 
 const env = process.env;
 const PORT = Number(env.PORT || 8787);
@@ -12,6 +14,75 @@ const SCOPES = env.HCA_SCOPES || "openid profile email slack_id verification_sta
 const SESSION_SECRET = env.SESSION_SECRET || "";
 const DIST = join(import.meta.dir, "..", "dist");
 const SECURE = PUBLIC_URL.startsWith("https://");
+const DATA_DIR = env.DATA_DIR || join(import.meta.dir, "..", "data");
+const GUARANTEE_DAYS = 7;
+// Program list: the YSWS Programs table of Hack Club's unified Airtable base.
+const AIRTABLE_PAT = env.AIRTABLE_PAT || "";
+const AIRTABLE_BASE = env.AIRTABLE_BASE || "app3A5kJwYqxMLOgh";
+const AIRTABLE_PROGRAMS = env.AIRTABLE_PROGRAMS_TABLE || "tblrGi9RARJy1A0c5";
+// Hackatime (OAuth app at hackatime.hackclub.com/oauth/applications, scopes
+// "profile read"): every reship is checked against tracked coding time.
+const HACKATIME_URL = (env.HACKATIME_URL || "https://hackatime.hackclub.com").replace(/\/$/, "");
+const HACKATIME_CLIENT_ID = env.HACKATIME_CLIENT_ID || "";
+const HACKATIME_CLIENT_SECRET = env.HACKATIME_CLIENT_SECRET || "";
+const hackatimeReady = () => !!(HACKATIME_CLIENT_ID && HACKATIME_CLIENT_SECRET);
+
+// ---------- Storage: one SQLite file (mount DATA_DIR on a volume in production) ----------
+mkdirSync(DATA_DIR, { recursive: true });
+const db = new Database(join(DATA_DIR, "reship.db"), { create: true });
+db.exec("PRAGMA journal_mode = WAL;");
+db.exec(`CREATE TABLE IF NOT EXISTS reships (
+  id TEXT PRIMARY KEY,
+  user_sub TEXT NOT NULL,
+  program TEXT NOT NULL,
+  project TEXT NOT NULL,
+  project_url TEXT NOT NULL,
+  hours REAL NOT NULL,
+  wish TEXT NOT NULL,
+  wish_url TEXT,
+  status TEXT NOT NULL DEFAULT 'submitted',
+  submitted_at INTEGER NOT NULL,
+  due_at INTEGER NOT NULL
+)`);
+db.exec("CREATE INDEX IF NOT EXISTS reships_user ON reships (user_sub, submitted_at DESC)");
+// Columns added after the first release.
+{
+  const have = new Set(db.query("PRAGMA table_info(reships)").all().map((c) => c.name));
+  if (!have.has("hackatime_projects")) db.exec("ALTER TABLE reships ADD COLUMN hackatime_projects TEXT");
+  if (!have.has("tracked_seconds")) db.exec("ALTER TABLE reships ADD COLUMN tracked_seconds REAL");
+}
+// One Hackatime connection per Hack Club account. The token is encrypted at
+// rest; it can only read (scope "profile read").
+db.exec(`CREATE TABLE IF NOT EXISTS hackatime (
+  user_sub TEXT PRIMARY KEY,
+  token TEXT NOT NULL,
+  hackatime_id TEXT,
+  slack_id TEXT,
+  trust_level TEXT,
+  connected_at INTEGER NOT NULL
+)`);
+const insertReship = db.query(`INSERT INTO reships
+  (id, user_sub, program, project, project_url, hours, wish, wish_url, submitted_at, due_at, hackatime_projects, tracked_seconds)
+  VALUES ($id, $sub, $program, $project, $projectUrl, $hours, $wish, $wishUrl, $submittedAt, $dueAt, $hackatimeProjects, $trackedSeconds)`);
+const listReships = db.query("SELECT * FROM reships WHERE user_sub = ? ORDER BY submitted_at DESC");
+const toReship = (r) => ({
+  id: r.id,
+  program: r.program,
+  project: r.project,
+  projectUrl: r.project_url,
+  hours: r.hours,
+  value: r.hours * 5,
+  wish: r.wish,
+  wishUrl: r.wish_url,
+  status: r.status,
+  submittedAt: r.submitted_at,
+  dueAt: r.due_at,
+  hackatimeProjects: r.hackatime_projects ? JSON.parse(r.hackatime_projects) : [],
+  trackedHours: r.tracked_seconds == null ? null : Math.round(r.tracked_seconds / 360) / 10,
+});
+const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const reshipId = () =>
+  "RS-" + [...randomBytes(6)].map((b) => ALPHABET[b % ALPHABET.length]).join("");
 
 // From https://auth.hackclub.com/.well-known/openid-configuration
 const HCA = {
@@ -21,7 +92,12 @@ const HCA = {
 };
 
 const SESSION = "reship_session";
-const STATE = "reship_oauth_state";
+// One cookie per pending sign-in, so two tabs or a double click don't
+// clobber each other: reship_state_<first 16 chars of state>.
+const STATE_PREFIX = "reship_state_";
+const LEGACY_STATE = "reship_oauth_state";
+const STATE_TTL = 600; // seconds
+const MAX_PENDING = 4;
 const SESSION_DAYS = 14;
 
 if (!SESSION_SECRET && env.NODE_ENV === "production")
@@ -58,10 +134,10 @@ function cookies(req) {
   }
   return out;
 }
-function cookie(name, value, maxAge) {
+function cookie(name, value, maxAge, path = "/") {
   return [
     `${name}=${encodeURIComponent(value)}`,
-    "Path=/",
+    `Path=${path}`,
     "HttpOnly",
     "SameSite=Lax",
     `Max-Age=${maxAge}`,
@@ -78,15 +154,103 @@ function redirect(location, headers = {}) {
 function json(data, status = 200) {
   return Response.json(data, { status, headers: { "Cache-Control": "no-store" } });
 }
-function page(title, message, status) {
-  const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} — Reship</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#171715;color:#ece2ca;font:16px/1.5 system-ui,sans-serif}main{max-width:420px;padding:32px}h1{font-size:22px;margin:0 0 8px}a{color:#f25320}</style><main><h1>${title}</h1><p>${message}</p><p><a href="/">Back to Reship</a></p></main>`;
-  return new Response(html, { status, headers: { "Content-Type": "text/html; charset=utf-8" } });
+const esc = (v) =>
+  String(v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+// Small standalone page for auth outcomes. actions: [{ href, label, primary }]
+function page(title, message, status, actions = [{ href: "/", label: "Back to Reship" }], headers = {}) {
+  const links = actions
+    .map((a) => `<a class="${a.primary ? "btn" : "link"}" href="${esc(a.href)}">${esc(a.label)}</a>`)
+    .join("");
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>${esc(title)} · Reship</title>
+<style>
+@font-face{font-family:Manrope;src:url("/assets/manrope-400.ttf") format("truetype");font-weight:400;font-display:swap}
+@font-face{font-family:Manrope;src:url("/assets/manrope-800.ttf") format("truetype");font-weight:800;font-display:swap}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;min-height:100vh;min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:24px;background:#171715;color:#ece2ca;font:400 16px/1.55 Manrope,system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
+main{width:100%;max-width:440px;text-align:center}
+h1{margin:0 0 12px;font-weight:800;font-size:clamp(24px,5vw,30px);line-height:1.15;letter-spacing:-0.01em}
+p{margin:0 auto;max-width:36ch;color:rgba(236,226,202,.78)}
+.actions{margin-top:28px;display:flex;flex-direction:column;align-items:center;gap:14px}
+.btn{display:inline-block;min-width:200px;padding:13px 22px;border-radius:8px;background:#f25320;color:#171715;font-weight:800;text-decoration:none}
+.btn:hover{background:#ff6a3a}
+.link{color:#ece2ca;text-decoration:underline;text-decoration-color:rgba(236,226,202,.4);text-underline-offset:3px}
+.link:hover{text-decoration-color:#ece2ca}
+a:focus-visible{outline:2px solid #f25320;outline-offset:3px}
+</style>
+</head>
+<body>
+<main>
+<h1>${esc(title)}</h1>
+<p>${esc(message)}</p>
+<div class="actions">${links}</div>
+</main>
+</body>
+</html>`;
+  return new Response(html, {
+    status,
+    headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", ...headers },
+  });
 }
 
 // ---------- Hack Club Auth ----------
+const PUBLIC_ORIGIN = new URL(PUBLIC_URL);
+const safePath = (next) => (next && /^\/(?!\/)[\w\-/?=&.]*$/.test(next) ? next : "/dashboard");
+const retryLink = (next) => `/auth/login?next=${encodeURIComponent(next)}`;
+
+// Is the browser already on PUBLIC_URL's host? Only say yes when we know it:
+// - X-Forwarded-Host from a proxy that sets it, else the Host header (direct
+//   or a Host-preserving proxy, as in production);
+// - a same-origin navigation (Sec-Fetch-Site) whose Referer is on PUBLIC_URL.
+// Vite's dev proxy rewrites Host to the Bun server (string shorthand means
+// changeOrigin: true) and adds no X-Forwarded-Host, so in dev a typed or
+// cross-site /auth/login takes one extra hop. That's cheap and always safe.
+function onPublicHost(req) {
+  const want = PUBLIC_ORIGIN.host;
+  const fwd = req.headers.get("x-forwarded-host");
+  const host = ((fwd && fwd.split(",")[0].trim()) || req.headers.get("host") || "").toLowerCase();
+  if (host === want) return true;
+  if (req.headers.get("sec-fetch-site") === "same-origin") {
+    try {
+      return new URL(req.headers.get("referer") || "").host === want;
+    } catch {}
+  }
+  return false;
+}
+
+// Pending sign-ins from the cookies: [{ name, state, next, exp }], newest first.
+function pendingStates(req) {
+  return Object.entries(cookies(req))
+    .filter(([name]) => name.startsWith(STATE_PREFIX))
+    .map(([name, value]) => ({ name, ...unseal(value) }))
+    .filter((p) => typeof p.state === "string" && p.exp)
+    .sort((a, b) => b.exp - a.exp);
+}
+const clearCookie = (name) => cookie(name, "", 0, "/auth");
+
 function login(req) {
   if (!CLIENT_ID || !CLIENT_SECRET)
     return page("Sign-in isn't set up yet", "Hack Club Auth credentials are missing on this server (HCA_CLIENT_ID and HCA_CLIENT_SECRET).", 503);
+  const reqUrl = new URL(req.url);
+  const next = safePath(reqUrl.searchParams.get("next"));
+
+  // The state cookie must live on the host Hack Club Auth sends people back to
+  // (PUBLIC_URL). If the browser came in on another name for this server
+  // (localhost vs 127.0.0.1), hop over once first. `hop=1` stops any loop, e.g.
+  // behind a proxy that rewrites Host.
+  if (!onPublicHost(req) && !reqUrl.searchParams.has("hop")) {
+    const there = new URL("/auth/login", PUBLIC_ORIGIN);
+    there.searchParams.set("next", next);
+    there.searchParams.set("hop", "1");
+    return redirect(there.href, { "Cache-Control": "no-store" });
+  }
+
   const state = randomBytes(24).toString("base64url");
   const url = new URL(HCA.authorize);
   url.search = new URLSearchParams({
@@ -96,19 +260,50 @@ function login(req) {
     scope: SCOPES,
     state,
   });
-  return redirect(url.href, { "Set-Cookie": cookie(STATE, state, 600) });
+  const headers = new Headers({ Location: url.href, "Cache-Control": "no-store" });
+  // Keep at most MAX_PENDING sign-ins in flight: drop the oldest.
+  for (const old of pendingStates(req).slice(MAX_PENDING - 1)) headers.append("Set-Cookie", clearCookie(old.name));
+  const exp = Date.now() + STATE_TTL * 1000;
+  headers.append("Set-Cookie", cookie(STATE_PREFIX + state.slice(0, 16), seal({ state, next, exp }), STATE_TTL, "/auth"));
+  return new Response(null, { status: 302, headers });
 }
 
 async function callback(req) {
   const url = new URL(req.url);
   const code = url.searchParams.get("code");
-  const state = url.searchParams.get("state");
-  const expected = cookies(req)[STATE];
-  const clearState = cookie(STATE, "", 0);
-  if (url.searchParams.get("error"))
-    return page("Sign-in was cancelled", "Hack Club Auth didn't complete the sign-in. You can try again.", 400);
-  if (!code || !state || !expected || state !== expected)
-    return page("Sign-in expired", "That sign-in link is no longer valid. Start again from Reship.", 400);
+  const state = url.searchParams.get("state") || "";
+  const pending = pendingStates(req);
+  const match = state && pending.find((p) => p.state === state);
+  const next = safePath(match ? match.next : pending[0]?.next);
+  const again = [
+    { href: retryLink(next), label: "Sign in again", primary: true },
+    { href: "/", label: "Back to Reship" },
+  ];
+  // Clear the state we used, plus the pre-multi-state cookie if it's lying around.
+  const cleanup = { "Set-Cookie": match ? clearCookie(match.name) : cookie(LEGACY_STATE, "", 0) };
+
+  const error = url.searchParams.get("error");
+  if (error) {
+    const denied = error === "access_denied";
+    console.warn("Hack Club Auth returned error:", error);
+    return page(
+      denied ? "Sign-in cancelled" : "Sign-in didn't finish",
+      denied
+        ? "You didn't allow Reship to use your Hack Club account, so you're not signed in."
+        : "Hack Club Auth couldn't complete the sign-in. Try again in a moment.",
+      400,
+      again,
+      cleanup,
+    );
+  }
+  if (!code || !match)
+    return page(
+      "Sign-in expired",
+      "This sign-in took too long or was started in another browser. Start it again and it'll go through.",
+      400,
+      again,
+      cleanup,
+    );
 
   const tokenRes = await fetch(HCA.token, {
     method: "POST",
@@ -123,13 +318,13 @@ async function callback(req) {
   });
   if (!tokenRes.ok) {
     console.error("token exchange failed", tokenRes.status, await tokenRes.text());
-    return page("Sign-in failed", "Hack Club Auth rejected the sign-in. Try again in a moment.", 502);
+    return page("Sign-in failed", "Hack Club Auth rejected the sign-in. Try again in a moment.", 502, again, cleanup);
   }
   const { access_token } = await tokenRes.json();
   const infoRes = await fetch(HCA.userinfo, { headers: { Authorization: `Bearer ${access_token}` } });
   if (!infoRes.ok) {
     console.error("userinfo failed", infoRes.status, await infoRes.text());
-    return page("Sign-in failed", "Couldn't read your Hack Club profile. Try again in a moment.", 502);
+    return page("Sign-in failed", "Couldn't read your Hack Club profile. Try again in a moment.", 502, again, cleanup);
   }
   const info = await infoRes.json();
   const user = {
@@ -142,10 +337,299 @@ async function callback(req) {
     yswsEligible: info.ysws_eligible ?? null,
     exp: Date.now() + SESSION_DAYS * 864e5,
   };
-  const headers = new Headers({ Location: "/dashboard" });
-  headers.append("Set-Cookie", clearState);
+  const headers = new Headers({ Location: next });
+  headers.append("Set-Cookie", cleanup["Set-Cookie"]);
   headers.append("Set-Cookie", cookie(SESSION, seal(user), SESSION_DAYS * 86400));
   return new Response(null, { status: 302, headers });
+}
+
+// ---------- Reships ----------
+const httpUrl = (v) => {
+  try {
+    const u = new URL(v);
+    return (u.protocol === "https:" || u.protocol === "http:") && v.length <= 500 ? u.href : null;
+  } catch {
+    return null;
+  }
+};
+const text = (v, max) => (typeof v === "string" && v.trim() && v.trim().length <= max ? v.trim() : null);
+const wantedProjects = (body) =>
+  Array.isArray(body?.hackatimeProjects)
+    ? [...new Set(body.hackatimeProjects.filter((n) => typeof n === "string" && n && n.length <= 200))].slice(0, 50)
+    : [];
+// The hours typed are an estimate; what Hackatime tracked on the chosen
+// projects is recorded next to it for review. Looked up here, never trusted
+// from the browser.
+async function pickTracked(user, wanted) {
+  const tracked = await hackatimeProjects(user);
+  if (tracked.error) return tracked;
+  const picked = tracked.projects.filter((p) => wanted.includes(p.name));
+  if (!picked.length) return { error: "Pick at least one of your Hackatime projects.", status: 422 };
+  return { names: picked.map((p) => p.name), seconds: picked.reduce((t, p) => t + p.seconds, 0) };
+}
+const setTracked = db.query(
+  "UPDATE reships SET hackatime_projects = $projects, tracked_seconds = $seconds WHERE id = $id AND user_sub = $sub",
+);
+async function linkHackatime(req, user, id) {
+  const origin = req.headers.get("origin");
+  if (origin && origin !== PUBLIC_ORIGIN.origin) return json({ error: "Bad origin" }, 403);
+  const row = db.query("SELECT * FROM reships WHERE id = ? AND user_sub = ?").get(id, user.sub);
+  if (!row) return json({ error: "No such reship." }, 404);
+  let body;
+  try {
+    body = await req.json();
+  } catch {
+    return json({ error: "Expected JSON." }, 400);
+  }
+  const wanted = wantedProjects(body);
+  if (!wanted.length) return json({ error: "Pick at least one Hackatime project.", fields: ["hackatime"] }, 422);
+  const picked = await pickTracked(user, wanted);
+  if (picked.error) return json({ error: picked.error, fields: ["hackatime"] }, picked.status);
+  setTracked.run({ $projects: JSON.stringify(picked.names), $seconds: picked.seconds, $id: id, $sub: user.sub });
+  return json({ reship: toReship(db.query("SELECT * FROM reships WHERE id = ?").get(id)) });
+}
+// Cancel: the reship is withdrawn and its row deleted. Fulfilled ones stay
+// on record, since the reward already went out.
+async function deleteReship(req, user, id) {
+  const origin = req.headers.get("origin");
+  if (origin && origin !== PUBLIC_ORIGIN.origin) return json({ error: "Bad origin" }, 403);
+  const row = db.query("SELECT status FROM reships WHERE id = ? AND user_sub = ?").get(id, user.sub);
+  if (!row) return json({ error: "No such reship." }, 404);
+  if (row.status === "fulfilled") return json({ error: "Fulfilled reships can’t be cancelled." }, 409);
+  db.query("DELETE FROM reships WHERE id = ? AND user_sub = ?").run(id, user.sub);
+  return json({ deleted: id });
+}
+async function createReship(req, user) {
+  // Cookies are SameSite=Lax; also refuse cross-origin writes outright.
+  const origin = req.headers.get("origin");
+  if (origin && origin !== new URL(PUBLIC_URL).origin) return json({ error: "Bad origin" }, 403);
+  let body;
+  try {
+    body = await req.json();
+  } catch {
+    return json({ error: "Expected JSON." }, 400);
+  }
+  const hours = Number(body.hours);
+  const fields = {
+    program: text(body.program, 80),
+    project: text(body.project, 120),
+    projectUrl: httpUrl(body.projectUrl),
+    wish: text(body.wish, 200),
+  };
+  const missing = Object.entries(fields).filter(([, v]) => !v).map(([k]) => k);
+  if (!(hours >= 0.25 && hours <= 1000 && Number.isInteger(hours * 4))) missing.push("hours");
+  const wishUrl = body.wishUrl ? httpUrl(body.wishUrl) : null;
+  if (body.wishUrl && !wishUrl) missing.push("wishUrl");
+  if (missing.length) return json({ error: "Some fields need another look.", fields: missing }, 422);
+  // Hackatime can be linked now or later (POST /api/reships/:id/hackatime).
+  let picked = null;
+  if (wantedProjects(body).length) {
+    picked = await pickTracked(user, wantedProjects(body));
+    if (picked.error) return json({ error: picked.error, fields: ["hackatime"] }, picked.status);
+  }
+  const now = Date.now();
+  const row = {
+    $id: reshipId(),
+    $sub: user.sub,
+    $program: fields.program,
+    $project: fields.project,
+    $projectUrl: fields.projectUrl,
+    $hours: hours,
+    $wish: fields.wish,
+    $wishUrl: wishUrl,
+    $submittedAt: now,
+    $dueAt: now + GUARANTEE_DAYS * 864e5,
+    $hackatimeProjects: picked && JSON.stringify(picked.names),
+    $trackedSeconds: picked && picked.seconds,
+  };
+  insertReship.run(row);
+  return json({ reship: toReship(db.query("SELECT * FROM reships WHERE id = ?").get(row.$id)) }, 201);
+}
+
+// ---------- Hackatime ----------
+// Connect: /auth/hackatime (signed in) -> Hackatime consent (PKCE) ->
+// /auth/hackatime/callback, which checks the account and stores the token.
+// Never calls /api/v1/authenticated/api_keys: that hands out a key that can
+// write heartbeats.
+const HT_PREFIX = "reship_ht_";
+const tokenKey = createHmac("sha256", secret).update("reship hackatime token v1").digest();
+function lockToken(token) {
+  const iv = randomBytes(12);
+  const c = createCipheriv("aes-256-gcm", tokenKey, iv);
+  const body = Buffer.concat([c.update(token, "utf8"), c.final()]);
+  return [iv, c.getAuthTag(), body].map(b64).join(".");
+}
+function unlockToken(sealed) {
+  try {
+    const [iv, tag, body] = sealed.split(".").map((p) => Buffer.from(p, "base64url"));
+    const d = createDecipheriv("aes-256-gcm", tokenKey, iv);
+    d.setAuthTag(tag);
+    return Buffer.concat([d.update(body), d.final()]).toString("utf8");
+  } catch {
+    return null; // SESSION_SECRET changed: treat as not connected
+  }
+}
+const getConnection = db.query("SELECT * FROM hackatime WHERE user_sub = ?");
+const putConnection = db.query(`INSERT INTO hackatime (user_sub, token, hackatime_id, slack_id, trust_level, connected_at)
+  VALUES ($sub, $token, $id, $slack, $trust, $at)
+  ON CONFLICT(user_sub) DO UPDATE SET token = $token, hackatime_id = $id, slack_id = $slack, trust_level = $trust, connected_at = $at`);
+const dropConnection = db.query("DELETE FROM hackatime WHERE user_sub = ?");
+
+function htPending(req) {
+  return Object.entries(cookies(req))
+    .filter(([name]) => name.startsWith(HT_PREFIX))
+    .map(([name, value]) => ({ name, ...unseal(value) }))
+    .filter((p) => typeof p.state === "string" && p.exp)
+    .sort((a, b) => b.exp - a.exp);
+}
+
+function hackatimeConnect(req) {
+  const reqUrl = new URL(req.url);
+  const next = safePath(reqUrl.searchParams.get("next"));
+  if (!hackatimeReady())
+    return page("Hackatime isn't set up yet", "This server is missing its Hackatime app (HACKATIME_CLIENT_ID and HACKATIME_CLIENT_SECRET).", 503, [
+      { href: next, label: "Back to Reship" },
+    ]);
+  // next is already a plain safe path, so it nests unencoded (safePath
+  // refuses "%", which would drop it after sign-in).
+  const here = `/auth/hackatime?next=${next}`;
+  if (!sessionOf(req)) return redirect(retryLink(here), { "Cache-Control": "no-store" });
+  if (!onPublicHost(req) && !reqUrl.searchParams.has("hop")) {
+    const there = new URL("/auth/hackatime", PUBLIC_ORIGIN);
+    there.searchParams.set("next", next);
+    there.searchParams.set("hop", "1");
+    return redirect(there.href, { "Cache-Control": "no-store" });
+  }
+  const state = randomBytes(24).toString("base64url");
+  const verifier = randomBytes(32).toString("base64url");
+  const url = new URL(`${HACKATIME_URL}/oauth/authorize`);
+  url.search = new URLSearchParams({
+    response_type: "code",
+    client_id: HACKATIME_CLIENT_ID,
+    redirect_uri: `${PUBLIC_URL}/auth/hackatime/callback`,
+    scope: "profile read",
+    state,
+    code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+    code_challenge_method: "S256",
+  });
+  const headers = new Headers({ Location: url.href, "Cache-Control": "no-store" });
+  for (const old of htPending(req).slice(MAX_PENDING - 1)) headers.append("Set-Cookie", clearCookie(old.name));
+  const exp = Date.now() + STATE_TTL * 1000;
+  headers.append("Set-Cookie", cookie(HT_PREFIX + state.slice(0, 16), seal({ state, verifier, next, exp }), STATE_TTL, "/auth"));
+  return new Response(null, { status: 302, headers });
+}
+
+async function hackatimeCallback(req) {
+  const url = new URL(req.url);
+  const state = url.searchParams.get("state") || "";
+  const pending = htPending(req);
+  const match = state && pending.find((p) => p.state === state);
+  const next = safePath(match ? match.next : pending[0]?.next);
+  const again = [
+    { href: `/auth/hackatime?next=${encodeURIComponent(next)}`, label: "Connect again", primary: true },
+    { href: next, label: "Back to Reship" },
+  ];
+  const cleanup = match ? { "Set-Cookie": clearCookie(match.name) } : {};
+  const fail = (title, message, status = 400) => page(title, message, status, again, cleanup);
+
+  const user = sessionOf(req);
+  if (!user) return redirect(retryLink(`/auth/hackatime?next=${next}`), cleanup);
+  const error = url.searchParams.get("error");
+  if (error)
+    return error === "access_denied"
+      ? fail("Hackatime not connected", "You didn't allow Reship to read your Hackatime, so it isn't connected. Reship needs it to check your hours.")
+      : fail("Hackatime didn't connect", "Hackatime couldn't finish connecting. Try again in a moment.");
+  const code = url.searchParams.get("code");
+  if (!code || !match)
+    return fail("Connection expired", "This took too long or was started in another browser. Start it again and it'll go through.");
+
+  let token;
+  try {
+    const res = await fetch(`${HACKATIME_URL}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: `${PUBLIC_URL}/auth/hackatime/callback`,
+        client_id: HACKATIME_CLIENT_ID,
+        client_secret: HACKATIME_CLIENT_SECRET,
+        code_verifier: match.verifier,
+      }),
+    });
+    if (!res.ok) throw new Error(`token ${res.status}`);
+    token = (await res.json()).access_token;
+    if (!token) throw new Error("no access_token");
+  } catch (err) {
+    console.error("hackatime token:", err.message);
+    return fail("Hackatime didn't connect", "Hackatime rejected the connection. Try again in a moment.", 502);
+  }
+  const me = await hackatime(token, "/api/v1/authenticated/me");
+  if (!me.ok) {
+    if (me.status === 401 || me.status === 403)
+      return fail("Hackatime can't be used", "Hackatime isn't sharing data for this account. If you think that's wrong, ask in #hackatime-help on Slack.", 403);
+    return fail("Hackatime didn't connect", "Couldn't read your Hackatime profile. Try again in a moment.", 502);
+  }
+  // Both sides know the Slack ID: they have to be the same person.
+  if (user.slackId && me.data.slack_id && me.data.slack_id !== user.slackId)
+    return fail(
+      "That's a different Hackatime account",
+      "The Hackatime account you approved belongs to another Slack user than your Hack Club account. Sign in to Hackatime as yourself and connect again.",
+      403,
+    );
+  const trust = me.data.trust_factor?.trust_level || null;
+  if (trust === "red")
+    return fail("Hackatime can't be used", "Hackatime has flagged this account, so Reship can't use its hours. Ask in #hackatime-help on Slack.", 403);
+  putConnection.run({
+    $sub: user.sub,
+    $token: lockToken(token),
+    $id: me.data.id == null ? null : String(me.data.id),
+    $slack: me.data.slack_id || null,
+    $trust: trust,
+    $at: Date.now(),
+  });
+  const headers = new Headers({ Location: next, "Cache-Control": "no-store" });
+  if (cleanup["Set-Cookie"]) headers.append("Set-Cookie", cleanup["Set-Cookie"]);
+  return new Response(null, { status: 302, headers });
+}
+
+async function hackatime(token, path) {
+  try {
+    const res = await fetch(HACKATIME_URL + path, {
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+      signal: AbortSignal.timeout(10e3),
+    });
+    return { ok: res.ok, status: res.status, data: res.ok ? await res.json() : null };
+  } catch (err) {
+    console.error("hackatime", path, err.message);
+    return { ok: false, status: 0, data: null };
+  }
+}
+
+// The user's Hackatime projects, all time: { projects } or { error, status }.
+async function hackatimeProjects(user) {
+  if (!hackatimeReady()) return { error: "Hackatime isn't set up on this server yet.", status: 503, code: "unconfigured" };
+  const row = getConnection.get(user.sub);
+  const token = row && unlockToken(row.token);
+  if (!token) return { error: "Connect Hackatime first.", status: 409, code: "disconnected" };
+  const res = await hackatime(token, "/api/v1/authenticated/projects?include_archived=true");
+  if (res.status === 401 || res.status === 403) {
+    // Revoked, or the account can no longer share data: connect again.
+    dropConnection.run(user.sub);
+    return { error: "Hackatime stopped sharing your data. Connect it again.", status: 409, code: "disconnected" };
+  }
+  if (!res.ok || !Array.isArray(res.data?.projects))
+    return { error: "Couldn't reach Hackatime. Try again in a moment.", status: 502, code: "unreachable" };
+  const projects = res.data.projects
+    .filter((p) => p && typeof p.name === "string" && p.name && Number(p.total_seconds) > 0)
+    .map((p) => ({
+      name: p.name,
+      seconds: Math.round(Number(p.total_seconds)),
+      lastHeartbeat: p.most_recent_heartbeat || null,
+      archived: !!p.archived,
+    }))
+    .sort((a, b) => String(b.lastHeartbeat || "").localeCompare(String(a.lastHeartbeat || "")) || b.seconds - a.seconds);
+  return { projects, trust: row.trust_level };
 }
 
 // ---------- Static files ----------
@@ -160,6 +644,71 @@ async function serveFile(path, fallback = null) {
     });
   }
   return fallback ? serveFile(fallback) : new Response("Not found", { status: 404 });
+}
+
+// ---------- Programs (Airtable) ----------
+// Only these non-personal fields are ever requested; the base also holds
+// participant records, which this server must never read.
+const PROGRAM_FIELDS = {
+  name: "Name",
+  icon: "Icon – CDN Link",
+  url: "Website URL",
+  start: "Start Date",
+  end: "End Date",
+  unlisted: "Unlisted",
+  weighted: "Weighted–Total",
+};
+const PROGRAMS_TTL = 15 * 60e3;
+let programsCache = { at: 0, list: null, pending: null };
+
+async function fetchPrograms() {
+  const records = [];
+  let offset = "";
+  do {
+    const url = new URL(`https://api.airtable.com/v0/${AIRTABLE_BASE}/${AIRTABLE_PROGRAMS}`);
+    url.searchParams.set("pageSize", "100");
+    for (const f of Object.values(PROGRAM_FIELDS)) url.searchParams.append("fields[]", f);
+    if (offset) url.searchParams.set("offset", offset);
+    const res = await fetch(url, { headers: { Authorization: `Bearer ${AIRTABLE_PAT}` } });
+    if (!res.ok) throw new Error(`Airtable ${res.status}`);
+    const data = await res.json();
+    records.push(...data.records);
+    offset = data.offset || "";
+  } while (offset);
+
+  const today = new Date().toISOString().slice(0, 10);
+  const seen = new Set();
+  return records
+    .map(({ fields: f }) => ({
+      name: String(f[PROGRAM_FIELDS.name] || "").trim(),
+      icon: httpUrl(f[PROGRAM_FIELDS.icon]) || null,
+      url: httpUrl(f[PROGRAM_FIELDS.url]) || null,
+      unlisted: !!f[PROGRAM_FIELDS.unlisted],
+      // Running: has started and not yet ended. Programs with no dates are
+      // mostly finished ones that were never dated, so they don't count.
+      active: !!f[PROGRAM_FIELDS.start] && f[PROGRAM_FIELDS.start] <= today && (!f[PROGRAM_FIELDS.end] || f[PROGRAM_FIELDS.end] >= today),
+      weighted: Math.round((Number(f[PROGRAM_FIELDS.weighted]) || 0) * 100) / 100,
+    }))
+    .filter((p) => p.name && p.name.length <= 80 && !p.unlisted && !seen.has(p.name.toLowerCase()) && seen.add(p.name.toLowerCase()))
+    // Weighted project count, all time: the programs people ship to most.
+    .sort((a, b) => b.weighted - a.weighted || a.name.localeCompare(b.name))
+    .map(({ unlisted, ...p }) => p);
+}
+
+// Serves the cached list; refreshes in the background once it is stale, and
+// keeps serving the old list if Airtable is down.
+async function programs() {
+  if (!AIRTABLE_PAT) return null;
+  const fresh = Date.now() - programsCache.at < PROGRAMS_TTL;
+  if (!fresh && !programsCache.pending)
+    programsCache.pending = fetchPrograms()
+      .then((list) => (programsCache = { at: Date.now(), list, pending: null }))
+      .catch((err) => {
+        console.error("programs:", err.message);
+        programsCache.pending = null;
+      });
+  if (!programsCache.list) await programsCache.pending;
+  return programsCache.list;
 }
 
 const server = Bun.serve({
@@ -178,6 +727,49 @@ const server = Bun.serve({
       if (!user) return json({ user: null });
       const { exp, ...profile } = user;
       return json({ user: profile });
+    }
+    if (pathname === "/auth/hackatime") return hackatimeConnect(req);
+    if (pathname === "/auth/hackatime/callback") return hackatimeCallback(req);
+    if (pathname === "/api/hackatime") {
+      const user = sessionOf(req);
+      if (!user) return json({ error: "Sign in first." }, 401);
+      if (req.method === "DELETE") {
+        const origin = req.headers.get("origin");
+        if (origin && origin !== PUBLIC_ORIGIN.origin) return json({ error: "Bad origin" }, 403);
+        dropConnection.run(user.sub);
+        return json({ connected: false });
+      }
+      const r = await hackatimeProjects(user);
+      if (r.code === "unconfigured") return json({ configured: false, connected: false });
+      if (r.code === "disconnected") return json({ configured: true, connected: false, reason: r.error });
+      if (r.error) return json({ configured: true, connected: true, error: r.error }, r.status);
+      return json({ configured: true, connected: true, projects: r.projects });
+    }
+    if (pathname === "/api/programs") {
+      const list = await programs();
+      if (!list) return json({ error: "The program list isn't available right now." }, 503);
+      return Response.json({ programs: list }, { headers: { "Cache-Control": "public, max-age=300" } });
+    }
+    const oneMatch = pathname.match(/^\/api\/reships\/(RS-[A-Z0-9]{6})$/);
+    if (oneMatch) {
+      const user = sessionOf(req);
+      if (!user) return json({ error: "Sign in first." }, 401);
+      if (req.method !== "DELETE") return json({ error: "Method not allowed" }, 405);
+      return deleteReship(req, user, oneMatch[1]);
+    }
+    const linkMatch = pathname.match(/^\/api\/reships\/(RS-[A-Z0-9]{6})\/hackatime$/);
+    if (linkMatch) {
+      const user = sessionOf(req);
+      if (!user) return json({ error: "Sign in first." }, 401);
+      if (req.method !== "POST") return json({ error: "Method not allowed" }, 405);
+      return linkHackatime(req, user, linkMatch[1]);
+    }
+    if (pathname === "/api/reships") {
+      const user = sessionOf(req);
+      if (!user) return json({ error: "Sign in first." }, 401);
+      if (req.method === "GET") return json({ reships: listReships.all(user.sub).map(toReship) });
+      if (req.method === "POST") return createReship(req, user);
+      return json({ error: "Method not allowed" }, 405);
     }
     if (pathname === "/dashboard" || pathname === "/dashboard/") {
       if (!sessionOf(req)) return redirect("/auth/login");
