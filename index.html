@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#171715" />
+    <meta
+      name="description"
+      content="Still waiting on another Hack Club program? Reship your existing project. $5 per reviewed hour toward what you want. Review and fulfillment guaranteed within 7 days of submission."
+    />
+    <title>Reship — Cut the wait.</title>
+    <link
+      rel="preload"
+      href="/assets/manrope-800.ttf"
+      as="font"
+      type="font/ttf"
+      crossorigin
+    />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23f25320'/%3E%3Cpath d='m20 16 16 16-16 16m16-32 16 16-16 16' fill='none' stroke='%23171715' stroke-width='7'/%3E%3C/svg%3E"
+    />
+  </head>
+  <body>
+    <svg class="icon-definitions" aria-hidden="true">
+      <defs>
+        <symbol id="arrow" viewBox="0 0 24 24">
+          <path d="M4 12h15m-6-6 6 6-6 6" />
+        </symbol>
+        <symbol id="chevrons" viewBox="0 0 32 24">
+          <path d="m4 3 9 9-9 9m14-18 9 9-9 9" />
+        </symbol>
+        <symbol id="link" viewBox="0 0 24 24">
+          <path
+            d="m10 13 4-4m-6 2-2 2a4 4 0 0 0 6 6l3-3m1-3 2-2a4 4 0 0 0-6-6L9 8"
+          />
+        </symbol>
+        <symbol id="speaker" viewBox="0 0 24 24">
+          <path d="M4 9v6h4l5 4V5L8 9H4Zm12.5-.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12" />
+        </symbol>
+      </defs>
+    </svg>
+    <main class="parcel" id="parcel">
+      <div class="fallback-art" aria-hidden="true">
+        <span class="fallback-type">re<br />ship</span>
+        <div class="fallback-tape"></div>
+      </div>
+      <div id="scene" aria-hidden="true"></div>
+      <div class="vignette" aria-hidden="true"></div>
+      <h1 class="sr-only">Reship your project. $5 per reviewed hour. Review and fulfillment within 7 days.</h1>
+      <div class="painted-wordmark" aria-label="Reship">reship</div>
+      <div class="corner-note">A HACK CLUB PROGRAM</div>
+      <button
+        class="peel-control"
+        id="peel"
+        aria-label="Pull to open the parcel"
+      >
+        <span>PULL TO OPEN</span
+        ><svg aria-hidden="true"><use href="#arrow" /></svg>
+      </button>
+      <div class="guarantee-label">
+        <strong>7 DAYS</strong><span>Review + fulfillment</span
+        ><small>FROM SUBMISSION TO RESHIP</small>
+      </div>
+      <a class="pill dithered" id="pill" href="/auth/login">
+        <span class="pill-label" id="pill-label">Log in with Hack Club</span>
+        <span class="pill-go" aria-hidden="true"><svg><use href="#arrow" /></svg></span>
+      </a>
+      <section class="desk" id="desk" aria-label="Dashboard" hidden>
+        <header class="desk-bar">
+          <span class="desk-mark">reship</span>
+          <div class="desk-user" data-when="in">
+            <span class="desk-avatar" id="avatar" aria-hidden="true"></span>
+            <span id="user-name"></span>
+            <form method="post" action="/auth/logout">
+              <button type="submit" class="desk-ghost">Log out</button>
+            </form>
+          </div>
+          <button type="button" class="desk-ghost" id="close-box">Close the box</button>
+        </header>
+        <div class="desk-body" data-when="in">
+          <div class="desk-hello">
+            <h1 id="greeting" tabindex="-1">Hey there.</h1>
+            <p>Stuck waiting on another program? Bring the project here. $5 per reviewed hour toward what you want, reviewed and fulfilled within 7 days.</p>
+          </div>
+          <div class="desk-grid">
+            <article class="sheet dithered">
+              <h2>Your reships</h2>
+              <p>Nothing in transit yet. Your first reship will show up here with its review and fulfillment status.</p>
+              <button type="button" class="desk-cta" disabled>Start a reship <span>soon</span></button>
+            </article>
+            <aside class="sheet sheet-facts dithered">
+              <h2>How it works</h2>
+              <ol>
+                <li><strong>$5</strong><span>per reviewed hour, toward what you want</span></li>
+                <li><strong>7 days</strong><span>review + fulfillment, from submission</span></li>
+                <li><strong>1 project</strong><span>the one you already built</span></li>
+              </ol>
+            </aside>
+          </div>
+        </div>
+        <div class="desk-body desk-out" data-when="out">
+          <article class="sheet dithered">
+            <h1 tabindex="-1">Sign in to see<br />your reships.</h1>
+            <p>Reship uses your Hack Club account. $5 per reviewed hour toward what you want, reviewed and fulfilled within 7 days.</p>
+            <a class="desk-cta" href="/auth/login">Log in with Hack Club <svg aria-hidden="true"><use href="#arrow" /></svg></a>
+          </article>
+        </div>
+      </section>
+      <button class="sound-toggle" id="sound-toggle" type="button" aria-pressed="true">
+        <svg aria-hidden="true"><use href="#speaker" /></svg
+        ><span class="sr-only">Sound</span>
+      </button>
+      <div class="scene-status" id="scene-status" role="status"></div>
+      <div class="curtain" aria-hidden="true"></div>
+    </main>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
