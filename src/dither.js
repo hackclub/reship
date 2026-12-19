@@ -58,14 +58,18 @@ export function installDither(root = document.documentElement) {
   root.style.setProperty("--dither-shade", `url(${bits(8, H, (x, y) => Math.pow(y / H, 2.2) * 0.62, 30)})`);
   root.style.setProperty("--dither-shade-size", `${8 * CELL}px ${H * CELL}px`);
 
-  // Layer 4: pool. An ellipse of light, densest in the middle.
+  // Layer 4: pool. An ellipse of light, densest in the middle. Only the desk
+  // shows it, so it waits for an idle moment instead of delaying first paint.
   const PW = 480, PH = 300;
-  const pool = bits(PW, PH, (x, y) => {
-    const dx = (x - PW / 2) / (PW / 2), dy = (y - PH / 2) / (PH / 2);
-    return Math.max(0, 1 - Math.sqrt(dx * dx + dy * dy)) ** 1.8 * 0.34;
-  }, 22, LIGHT);
-  root.style.setProperty("--dither-pool", `url(${pool})`);
-  root.style.setProperty("--dither-pool-size", `${PW * CELL}px ${PH * CELL}px`);
+  const later = window.requestIdleCallback || ((fn) => setTimeout(fn, 200));
+  later(() => {
+    const pool = bits(PW, PH, (x, y) => {
+      const dx = (x - PW / 2) / (PW / 2), dy = (y - PH / 2) / (PH / 2);
+      return Math.max(0, 1 - Math.sqrt(dx * dx + dy * dy)) ** 1.8 * 0.34;
+    }, 22, LIGHT);
+    root.style.setProperty("--dither-pool", `url(${pool})`);
+    root.style.setProperty("--dither-pool-size", `${PW * CELL}px ${PH * CELL}px`);
+  }, { timeout: 2000 });
 }
 
 // Layer 4 (installDither): --dither-pool, sparse cream dots: a pool of light on the floor.

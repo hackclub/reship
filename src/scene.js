@@ -5,6 +5,12 @@ import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 import { ShaderPass } from "three/addons/postprocessing/ShaderPass.js";
 import { RectAreaLightUniformsLib } from "three/addons/lights/RectAreaLightUniformsLib.js";
+import cardboardUrl from "./assets/cardboard.webp";
+import tapeUrl from "./assets/tape.webp";
+import orpheusFlag from "./assets/stickers/orpheus-flag.webp";
+import inside from "./assets/stickers/inside.webp";
+import orpheusBoba from "./assets/stickers/orpheus-boba.webp";
+import hIcon from "./assets/stickers/h-icon.webp";
 
 // Opening timeline, as fractions of the full sequence (0 = sealed, 1 = open).
 const TEAR = [0.02, 0.42]; // peel front runs the length of the tape
@@ -26,10 +32,10 @@ const TAB = 1.15; // lifted grip at the free end of the tape
 // Stickers on the closed box. `at` is the default centre as a fraction of the
 // screen, `px` the longest side on a desktop screen, `rot` the screen angle.
 const STICKERS = [
-  { id: "orpheus-flag", src: "/assets/stickers/orpheus-flag.webp", at: [0.13, 0.18], mobileAt: [0.22, 0.12], px: 170, rot: -8 },
-  { id: "inside", src: "/assets/stickers/inside.webp", at: [0.4, 0.13], mobileAt: [0.62, 0.21], px: 120, rot: -6 },
-  { id: "orpheus-boba", src: "/assets/stickers/orpheus-boba.webp", at: [0.7, 0.17], mobileAt: [0.2, 0.79], px: 140, rot: 10 },
-  { id: "h-icon", src: "/assets/stickers/h-icon.webp", at: [0.6, 0.76], mobileAt: [0.8, 0.82], px: 100, rot: 9 },
+  { id: "orpheus-flag", src: orpheusFlag, at: [0.13, 0.18], mobileAt: [0.22, 0.12], px: 170, rot: -8 },
+  { id: "inside", src: inside, at: [0.4, 0.13], mobileAt: [0.62, 0.21], px: 120, rot: -6 },
+  { id: "orpheus-boba", src: orpheusBoba, at: [0.7, 0.17], mobileAt: [0.2, 0.79], px: 140, rot: 10 },
+  { id: "h-icon", src: hIcon, at: [0.6, 0.76], mobileAt: [0.8, 0.82], px: 100, rot: 9 },
 ];
 const STICKER_KEY = "reship-stickers-v1";
 const SURFACE = 0.052; // the flap face, box-local z
@@ -89,6 +95,11 @@ function tearEdges(ctx, width, height, depth, seed, fibres) {
   ctx.restore();
 }
 
+// Hands the main thread back between setup steps, so building the scene is a
+// run of short tasks instead of one long one that blocks input.
+const yieldToMain = () =>
+  globalThis.scheduler?.yield ? globalThis.scheduler.yield() : new Promise((resolve) => setTimeout(resolve, 0));
+
 export async function createParcelScene(host, { reducedMotion, onFailure, onFrame, onLights, onSticker }) {
   RectAreaLightUniformsLib.init();
   const renderer = new THREE.WebGLRenderer({
@@ -133,6 +144,7 @@ export async function createParcelScene(host, { reducedMotion, onFailure, onFram
   });
   composer.addPass(dither);
 
+  await yieldToMain();
   const pmrem = new THREE.PMREMGenerator(renderer);
   const environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
   pmrem.dispose();
@@ -153,7 +165,9 @@ export async function createParcelScene(host, { reducedMotion, onFailure, onFram
   rim.position.set(7, -2, 5);
   scene.add(rim);
 
-  const loader = new THREE.TextureLoader();
+  // Same-origin, so no CORS request: the CSS fallback has already fetched
+  // these files and the browser can reuse that copy.
+  const loader = new THREE.TextureLoader().setCrossOrigin(undefined);
   const loadImage = (src) =>
     new Promise((resolve) => {
       const img = new Image();
@@ -163,14 +177,15 @@ export async function createParcelScene(host, { reducedMotion, onFailure, onFram
       img.src = src;
     });
   const [cardboard, adhesive, stickerImages] = await Promise.all([
-    loader.loadAsync("/assets/cardboard.png"),
-    loader.loadAsync("/assets/tape.png"),
+    loader.loadAsync(cardboardUrl),
+    loader.loadAsync(tapeUrl),
     Promise.all(STICKERS.map((d) => loadImage(d.src))),
   ]);
   await Promise.all([
     document.fonts.load("800 48px Manrope"),
     document.fonts.load("400 48px Manrope"),
   ]);
+  await yieldToMain();
   const anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
   cardboard.colorSpace = THREE.SRGBColorSpace;
   cardboard.wrapS = cardboard.wrapT = THREE.RepeatWrapping;
@@ -843,6 +858,7 @@ export async function createParcelScene(host, { reducedMotion, onFailure, onFram
   }
 
   // ---------- Kraft interior ----------
+  await yieldToMain();
   const kraftCanvas = document.createElement("canvas");
   kraftCanvas.width = kraftCanvas.height = 512;
   {
@@ -1014,6 +1030,7 @@ export async function createParcelScene(host, { reducedMotion, onFailure, onFram
     return flickering || moving || (!lightsOn && lightsLevel > 0);
   }
   // ---------- Torn board under the tape ----------
+  await yieldToMain();
   const scarCanvas = document.createElement("canvas");
   scarCanvas.width = 2048;
   scarCanvas.height = 192;
@@ -1204,6 +1221,7 @@ export async function createParcelScene(host, { reducedMotion, onFailure, onFram
     backTexture.needsUpdate = true;
   }
 
+  await yieldToMain();
   const tapeGeometry = new THREE.PlaneGeometry(1, 1, 300, 8);
   const tapeBase = tapeGeometry.attributes.position.array.slice();
   const tapeFront = new THREE.MeshPhysicalMaterial({
@@ -1510,6 +1528,11 @@ export async function createParcelScene(host, { reducedMotion, onFailure, onFram
   function request() {
     if (!raf && alive && visible) raf = requestAnimationFrame(frame);
   }
+  // Compile every shader before the first frame, in parallel where the
+  // driver allows (KHR_parallel_shader_compile), instead of stalling it.
+  await yieldToMain();
+  await renderer.compileAsync(scene, camera).catch(() => {});
+  await yieldToMain();
   const observer = new ResizeObserver(resize);
   observer.observe(host);
   resize();
