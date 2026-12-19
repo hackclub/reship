@@ -115,6 +115,12 @@ export async function createParcelScene(host, { reducedMotion, onFailure, onFram
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFShadowMap;
   host.appendChild(renderer.domElement);
+  // Setup awaits several times; a context lost meanwhile (app switch, GPU
+  // reset) must still end in the CSS fallback, so watch for it from the start.
+  let contextLost = false;
+  const lostDuringSetup = new Promise((resolve) =>
+    renderer.domElement.addEventListener("webglcontextlost", () => resolve((contextLost = true)), { once: true }),
+  );
 
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(FOV, 1, 1, 220);
@@ -1530,9 +1536,18 @@ export async function createParcelScene(host, { reducedMotion, onFailure, onFram
   }
   // Compile every shader before the first frame, in parallel where the
   // driver allows (KHR_parallel_shader_compile), instead of stalling it.
+  // On a lost context compileAsync never settles, and a slow driver can take
+  // a while: give up waiting after a few seconds (the first frame compiles
+  // whatever is left).
   await yieldToMain();
-  await renderer.compileAsync(scene, camera).catch(() => {});
+  await Promise.race([
+    renderer.compileAsync(scene, camera).catch(() => {}),
+    lostDuringSetup,
+    new Promise((resolve) => setTimeout(resolve, 8000)),
+  ]);
   await yieldToMain();
+  // Thrown before the context-loss handler below exists, so main.js falls back.
+  if (contextLost) throw new Error("WebGL context lost during setup");
   const observer = new ResizeObserver(resize);
   observer.observe(host);
   resize();
