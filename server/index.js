@@ -2,8 +2,7 @@
 // (OpenID Connect, authorization-code flow) and guards the dashboard.
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { join, normalize } from "node:path";
-import { mkdirSync } from "node:fs";
-import { Database } from "bun:sqlite";
+import { SQL } from "bun";
 
 const env = process.env;
 const PORT = Number(env.PORT || 8787);
@@ -14,7 +13,6 @@ const SCOPES = env.HCA_SCOPES || "openid profile email slack_id verification_sta
 const SESSION_SECRET = env.SESSION_SECRET || "";
 const DIST = join(import.meta.dir, "..", "dist");
 const SECURE = PUBLIC_URL.startsWith("https://");
-const DATA_DIR = env.DATA_DIR || join(import.meta.dir, "..", "data");
 const GUARANTEE_DAYS = 7;
 // Program list: the YSWS Programs table of Hack Club's unified Airtable base.
 const AIRTABLE_PAT = env.AIRTABLE_PAT || "";
@@ -27,58 +25,56 @@ const HACKATIME_CLIENT_ID = env.HACKATIME_CLIENT_ID || "";
 const HACKATIME_CLIENT_SECRET = env.HACKATIME_CLIENT_SECRET || "";
 const hackatimeReady = () => !!(HACKATIME_CLIENT_ID && HACKATIME_CLIENT_SECRET);
 
-// ---------- Storage: one SQLite file (mount DATA_DIR on a volume in production) ----------
-mkdirSync(DATA_DIR, { recursive: true });
-const db = new Database(join(DATA_DIR, "reship.db"), { create: true });
-db.exec("PRAGMA journal_mode = WAL;");
-db.exec(`CREATE TABLE IF NOT EXISTS reships (
+// ---------- Storage: Postgres (DATABASE_URL; Orchard databases reship-dev / reship-prod) ----------
+const DATABASE_URL = env.DATABASE_URL || "";
+if (!DATABASE_URL) throw new Error("DATABASE_URL is required (see README: Database)");
+const sql = new SQL(DATABASE_URL);
+await sql`CREATE TABLE IF NOT EXISTS reships (
   id TEXT PRIMARY KEY,
   user_sub TEXT NOT NULL,
   program TEXT NOT NULL,
   project TEXT NOT NULL,
   project_url TEXT NOT NULL,
-  hours REAL NOT NULL,
+  hours DOUBLE PRECISION NOT NULL,
   wish TEXT NOT NULL,
   wish_url TEXT,
   status TEXT NOT NULL DEFAULT 'submitted',
-  submitted_at INTEGER NOT NULL,
-  due_at INTEGER NOT NULL
-)`);
-db.exec("CREATE INDEX IF NOT EXISTS reships_user ON reships (user_sub, submitted_at DESC)");
-// Columns added after the first release.
-{
-  const have = new Set(db.query("PRAGMA table_info(reships)").all().map((c) => c.name));
-  if (!have.has("hackatime_projects")) db.exec("ALTER TABLE reships ADD COLUMN hackatime_projects TEXT");
-  if (!have.has("tracked_seconds")) db.exec("ALTER TABLE reships ADD COLUMN tracked_seconds REAL");
-}
+  submitted_at BIGINT NOT NULL,
+  due_at BIGINT NOT NULL,
+  hackatime_projects TEXT,
+  tracked_seconds DOUBLE PRECISION
+)`;
+await sql`CREATE INDEX IF NOT EXISTS reships_user ON reships (user_sub, submitted_at DESC)`;
 // One Hackatime connection per Hack Club account. The token is encrypted at
 // rest; it can only read (scope "profile read").
-db.exec(`CREATE TABLE IF NOT EXISTS hackatime (
+await sql`CREATE TABLE IF NOT EXISTS hackatime (
   user_sub TEXT PRIMARY KEY,
   token TEXT NOT NULL,
   hackatime_id TEXT,
   slack_id TEXT,
   trust_level TEXT,
-  connected_at INTEGER NOT NULL
-)`);
-const insertReship = db.query(`INSERT INTO reships
-  (id, user_sub, program, project, project_url, hours, wish, wish_url, submitted_at, due_at, hackatime_projects, tracked_seconds)
-  VALUES ($id, $sub, $program, $project, $projectUrl, $hours, $wish, $wishUrl, $submittedAt, $dueAt, $hackatimeProjects, $trackedSeconds)`);
-const listReships = db.query("SELECT * FROM reships WHERE user_sub = ? ORDER BY submitted_at DESC");
+  connected_at BIGINT NOT NULL
+)`;
+const getReship = async (id, sub) =>
+  (sub == null
+    ? await sql`SELECT * FROM reships WHERE id = ${id}`
+    : await sql`SELECT * FROM reships WHERE id = ${id} AND user_sub = ${sub}`)[0];
+const listReships = (sub) => sql`SELECT * FROM reships WHERE user_sub = ${sub} ORDER BY submitted_at DESC`;
+const num = (v) => (v == null ? null : Number(v));
 const toReship = (r) => ({
   id: r.id,
   program: r.program,
   project: r.project,
   projectUrl: r.project_url,
-  hours: r.hours,
-  value: r.hours * 5,
+  hours: Number(r.hours),
+  value: Number(r.hours) * 5,
   wish: r.wish,
   wishUrl: r.wish_url,
   status: r.status,
-  submittedAt: r.submitted_at,
-  dueAt: r.due_at,
+  submittedAt: num(r.submitted_at),
+  dueAt: num(r.due_at),
   hackatimeProjects: r.hackatime_projects ? JSON.parse(r.hackatime_projects) : [],
-  trackedHours: r.tracked_seconds == null ? null : Math.round(r.tracked_seconds / 360) / 10,
+  trackedHours: r.tracked_seconds == null ? null : Math.round(Number(r.tracked_seconds) / 360) / 10,
 });
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const reshipId = () =>
@@ -367,13 +363,10 @@ async function pickTracked(user, wanted) {
   if (!picked.length) return { error: "Pick at least one of your Hackatime projects.", status: 422 };
   return { names: picked.map((p) => p.name), seconds: picked.reduce((t, p) => t + p.seconds, 0) };
 }
-const setTracked = db.query(
-  "UPDATE reships SET hackatime_projects = $projects, tracked_seconds = $seconds WHERE id = $id AND user_sub = $sub",
-);
 async function linkHackatime(req, user, id) {
   const origin = req.headers.get("origin");
   if (origin && origin !== PUBLIC_ORIGIN.origin) return json({ error: "Bad origin" }, 403);
-  const row = db.query("SELECT * FROM reships WHERE id = ? AND user_sub = ?").get(id, user.sub);
+  const row = await getReship(id, user.sub);
   if (!row) return json({ error: "No such reship." }, 404);
   let body;
   try {
@@ -385,18 +378,19 @@ async function linkHackatime(req, user, id) {
   if (!wanted.length) return json({ error: "Pick at least one Hackatime project.", fields: ["hackatime"] }, 422);
   const picked = await pickTracked(user, wanted);
   if (picked.error) return json({ error: picked.error, fields: ["hackatime"] }, picked.status);
-  setTracked.run({ $projects: JSON.stringify(picked.names), $seconds: picked.seconds, $id: id, $sub: user.sub });
-  return json({ reship: toReship(db.query("SELECT * FROM reships WHERE id = ?").get(id)) });
+  await sql`UPDATE reships SET hackatime_projects = ${JSON.stringify(picked.names)}, tracked_seconds = ${picked.seconds}
+    WHERE id = ${id} AND user_sub = ${user.sub}`;
+  return json({ reship: toReship(await getReship(id)) });
 }
 // Cancel: the reship is withdrawn and its row deleted. Fulfilled ones stay
 // on record, since the reward already went out.
 async function deleteReship(req, user, id) {
   const origin = req.headers.get("origin");
   if (origin && origin !== PUBLIC_ORIGIN.origin) return json({ error: "Bad origin" }, 403);
-  const row = db.query("SELECT status FROM reships WHERE id = ? AND user_sub = ?").get(id, user.sub);
+  const row = await getReship(id, user.sub);
   if (!row) return json({ error: "No such reship." }, 404);
   if (row.status === "fulfilled") return json({ error: "Fulfilled reships can’t be cancelled." }, 409);
-  db.query("DELETE FROM reships WHERE id = ? AND user_sub = ?").run(id, user.sub);
+  await sql`DELETE FROM reships WHERE id = ${id} AND user_sub = ${user.sub}`;
   return json({ deleted: id });
 }
 async function createReship(req, user) {
@@ -429,21 +423,21 @@ async function createReship(req, user) {
   }
   const now = Date.now();
   const row = {
-    $id: reshipId(),
-    $sub: user.sub,
-    $program: fields.program,
-    $project: fields.project,
-    $projectUrl: fields.projectUrl,
-    $hours: hours,
-    $wish: fields.wish,
-    $wishUrl: wishUrl,
-    $submittedAt: now,
-    $dueAt: now + GUARANTEE_DAYS * 864e5,
-    $hackatimeProjects: picked && JSON.stringify(picked.names),
-    $trackedSeconds: picked && picked.seconds,
+    id: reshipId(),
+    user_sub: user.sub,
+    program: fields.program,
+    project: fields.project,
+    project_url: fields.projectUrl,
+    hours,
+    wish: fields.wish,
+    wish_url: wishUrl,
+    submitted_at: now,
+    due_at: now + GUARANTEE_DAYS * 864e5,
+    hackatime_projects: picked ? JSON.stringify(picked.names) : null,
+    tracked_seconds: picked ? picked.seconds : null,
   };
-  insertReship.run(row);
-  return json({ reship: toReship(db.query("SELECT * FROM reships WHERE id = ?").get(row.$id)) }, 201);
+  await sql`INSERT INTO reships ${sql(row)}`;
+  return json({ reship: toReship(await getReship(row.id)) }, 201);
 }
 
 // ---------- Hackatime ----------
@@ -469,11 +463,11 @@ function unlockToken(sealed) {
     return null; // SESSION_SECRET changed: treat as not connected
   }
 }
-const getConnection = db.query("SELECT * FROM hackatime WHERE user_sub = ?");
-const putConnection = db.query(`INSERT INTO hackatime (user_sub, token, hackatime_id, slack_id, trust_level, connected_at)
-  VALUES ($sub, $token, $id, $slack, $trust, $at)
-  ON CONFLICT(user_sub) DO UPDATE SET token = $token, hackatime_id = $id, slack_id = $slack, trust_level = $trust, connected_at = $at`);
-const dropConnection = db.query("DELETE FROM hackatime WHERE user_sub = ?");
+const getConnection = async (sub) => (await sql`SELECT * FROM hackatime WHERE user_sub = ${sub}`)[0];
+const putConnection = (c) => sql`INSERT INTO hackatime ${sql(c)}
+  ON CONFLICT (user_sub) DO UPDATE SET token = EXCLUDED.token, hackatime_id = EXCLUDED.hackatime_id,
+    slack_id = EXCLUDED.slack_id, trust_level = EXCLUDED.trust_level, connected_at = EXCLUDED.connected_at`;
+const dropConnection = (sub) => sql`DELETE FROM hackatime WHERE user_sub = ${sub}`;
 
 function htPending(req) {
   return Object.entries(cookies(req))
@@ -580,13 +574,13 @@ async function hackatimeCallback(req) {
   const trust = me.data.trust_factor?.trust_level || null;
   if (trust === "red")
     return fail("Hackatime can't be used", "Hackatime has flagged this account, so Reship can't use its hours. Ask in #hackatime-help on Slack.", 403);
-  putConnection.run({
-    $sub: user.sub,
-    $token: lockToken(token),
-    $id: me.data.id == null ? null : String(me.data.id),
-    $slack: me.data.slack_id || null,
-    $trust: trust,
-    $at: Date.now(),
+  await putConnection({
+    user_sub: user.sub,
+    token: lockToken(token),
+    hackatime_id: me.data.id == null ? null : String(me.data.id),
+    slack_id: me.data.slack_id || null,
+    trust_level: trust,
+    connected_at: Date.now(),
   });
   const headers = new Headers({ Location: next, "Cache-Control": "no-store" });
   if (cleanup["Set-Cookie"]) headers.append("Set-Cookie", cleanup["Set-Cookie"]);
@@ -609,13 +603,13 @@ async function hackatime(token, path) {
 // The user's Hackatime projects, all time: { projects } or { error, status }.
 async function hackatimeProjects(user) {
   if (!hackatimeReady()) return { error: "Hackatime isn't set up on this server yet.", status: 503, code: "unconfigured" };
-  const row = getConnection.get(user.sub);
+  const row = await getConnection(user.sub);
   const token = row && unlockToken(row.token);
   if (!token) return { error: "Connect Hackatime first.", status: 409, code: "disconnected" };
   const res = await hackatime(token, "/api/v1/authenticated/projects?include_archived=true");
   if (res.status === 401 || res.status === 403) {
     // Revoked, or the account can no longer share data: connect again.
-    dropConnection.run(user.sub);
+    await dropConnection(user.sub);
     return { error: "Hackatime stopped sharing your data. Connect it again.", status: 409, code: "disconnected" };
   }
   if (!res.ok || !Array.isArray(res.data?.projects))
@@ -736,7 +730,7 @@ const server = Bun.serve({
       if (req.method === "DELETE") {
         const origin = req.headers.get("origin");
         if (origin && origin !== PUBLIC_ORIGIN.origin) return json({ error: "Bad origin" }, 403);
-        dropConnection.run(user.sub);
+        await dropConnection(user.sub);
         return json({ connected: false });
       }
       const r = await hackatimeProjects(user);
@@ -767,7 +761,7 @@ const server = Bun.serve({
     if (pathname === "/api/reships") {
       const user = sessionOf(req);
       if (!user) return json({ error: "Sign in first." }, 401);
-      if (req.method === "GET") return json({ reships: listReships.all(user.sub).map(toReship) });
+      if (req.method === "GET") return json({ reships: (await listReships(user.sub)).map(toReship) });
       if (req.method === "POST") return createReship(req, user);
       return json({ error: "Method not allowed" }, 405);
     }
