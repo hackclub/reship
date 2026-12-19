@@ -1510,9 +1510,12 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
         }
         if (reships.length || hadReships) return view("home");
       } else return goSignIn(opened);
+      // Signed in with no reships: the intro, unless a label is half done.
+      // (The "seen the intro" flag is per browser, not per account, so it
+      // doesn't get to skip it.)
       view("flow");
       const started = QUESTIONS.some((q) => draft[q] != null);
-      show(started ? firstOpen() : store.get(SEEN, false) ? "program" : "guarantee");
+      show(started ? firstOpen() : "guarantee");
     },
     close() {},
   };
