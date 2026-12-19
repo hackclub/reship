@@ -19,7 +19,7 @@ const MIGRATIONS = [
     slack_id text,
     verification text,
     ysws_eligible boolean,
-    -- Sealed JSON from the ship-time consent: names, email, address, birthday.
+    -- Sealed JSON from the last sign-in: names, email, address, birthday.
     identity text,
     identity_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT now(),

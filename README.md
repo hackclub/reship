@@ -6,7 +6,7 @@ The site is a single WebGL page (Vite + three.js) with a small Bun server for Ha
 
 ## Shipping
 
-A label is saved as a draft. Shipping it collects what the Unified YSWS database needs: name, email, address and birthday from Hack Club Auth (asked for at ship time, as a second consent), a code URL, a playable URL, a screenshot and a description. Hackatime has to be linked.
+A label is saved as a draft. Shipping it collects what the Unified YSWS database needs: name, email, address and birthday from Hack Club Auth (asked for at sign-in), a code URL, a playable URL, a screenshot and a description. Hackatime has to be linked.
 
 Reship reviews a few projects at a time. A shipped project takes one of the review slots (10 by default, set on `/admin`) and its 7 days start; when they're all taken it waits in line and moves up on its own. Slots free up on fulfilment, rejection or cancel.
 

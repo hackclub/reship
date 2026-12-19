@@ -594,11 +594,12 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
   }
 
   // ---------- Shipping ----------
-  // The answers live in localStorage (one reship at a time), so the trip to
-  // Hack Club Auth for the ship consent loses nothing.
+  // The answers live in localStorage (one reship at a time), so a trip to
+  // Hack Club Auth (to pick up changed details) loses nothing.
   let ship = store.get(SHIP, null);
   const saveShip = () => store.set(SHIP, ship);
-  // { identity, fresh, missing, blocked } from /api/identity; null until loaded.
+  // { identity, missing, blocked, nameIssue } from /api/identity (what the
+  // last sign-in shared); null until loaded.
   let who = null;
   let slots = null;
   const loadWho = () =>
@@ -629,9 +630,11 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
     who = null;
     Promise.race([loadWho(), new Promise((ok) => setTimeout(ok, 600))]).then(go);
   }
+  // Signing in again re-reads the details from Hack Club Auth, then carries
+  // on shipping.
   const consent = (r) => {
     store.set("reship-ship-resume", r.id);
-    location.assign("/auth/login?consent=ship&next=/dashboard");
+    location.assign("/auth/login?next=/dashboard");
   };
   const hcaLink = '<a href="https://auth.hackclub.com" target="_blank" rel="noopener">Hack Club Auth</a>';
   const MISSING = { email: "email", name: "first and last name", slack: "Slack account", birthday: "birthday", address: "mailing address" };
@@ -641,12 +644,13 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
     const out = { title: "Your details from Hack Club", backAction: () => (r.status === "draft" ? view("home") : show("details", { dir: -1, data: r })) };
     if (!who)
       return { ...out, body: `<p class="modal-aside ht-wait">Checking your Hack Club account…</p>`, valid: () => false, bind: () => loadWho().then(() => current === "ship-who" && show("ship-who", { dir: 0, data: r })) };
-    if (!who.identity || !who.fresh)
+    // Only a session from before sign-in asked for everything gets here.
+    if (!who.identity)
       return {
         ...out,
-        title: "Confirm your shipping details",
-        body: `<p>To pay this out, Hack Club needs your mailing address and birthday alongside the project. You’re already signed in, so it’s one click on ${hcaLink} to share them, and you’re straight back here.</p>`,
-        primary: "Share details",
+        title: "Sign in once more",
+        body: `<p>Reship now reads your mailing address and birthday when you sign in, and this session started before that. Sign in again on ${hcaLink} and you’re straight back here.</p>`,
+        primary: "Sign in again",
         valid: () => true,
         next: () => consent(r),
       };

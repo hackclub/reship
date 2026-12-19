@@ -17,16 +17,13 @@ const PORT = Number(env.PORT || 8787);
 const PUBLIC_URL = (env.PUBLIC_URL || `http://127.0.0.1:${PORT}`).replace(/\/$/, "");
 const CLIENT_ID = env.HCA_CLIENT_ID || "";
 const CLIENT_SECRET = env.HCA_CLIENT_SECRET || "";
-const SCOPES = env.HCA_SCOPES || "openid profile email slack_id verification_status";
-// Asked for only when shipping (a second consent), so Reship holds address
-// and birthday just for people who ship. Needs an "HQ official" HCA app.
-const SHIP_SCOPES = env.HCA_SHIP_SCOPES || "address birthdate";
+// One sign-in asks for everything, including the address and birthday the
+// Unified YSWS submission needs (those need an "HQ official" HCA app).
+const SCOPES = env.HCA_SCOPES || "openid profile email slack_id verification_status address birthdate";
 const DIST = join(import.meta.dir, "..", "dist");
 const SECURE = PUBLIC_URL.startsWith("https://");
 // Slack IDs or Hack Club Auth subs allowed into /admin, comma-separated.
 const ADMINS = new Set((env.RESHIP_ADMINS || "").split(",").map((v) => v.trim()).filter(Boolean));
-// The ship consent is trusted for this long before it's asked again.
-const IDENTITY_TTL = 24 * 3600e3;
 // Program list: the YSWS Programs table of Hack Club's unified Airtable base.
 const AIRTABLE_PAT = env.AIRTABLE_PAT || "";
 const AIRTABLE_BASE = env.AIRTABLE_BASE || "app3A5kJwYqxMLOgh";
@@ -191,8 +188,6 @@ function login(req) {
     return page("Sign-in isn't set up yet", "Hack Club Auth credentials are missing on this server (HCA_CLIENT_ID and HCA_CLIENT_SECRET).", 503);
   const reqUrl = new URL(req.url);
   const next = safePath(reqUrl.searchParams.get("next"));
-  // consent=ship also asks for address and birthday (see SHIP_SCOPES).
-  const ship = reqUrl.searchParams.get("consent") === "ship";
 
   // The state cookie must live on the host Hack Club Auth sends people back to
   // (PUBLIC_URL). If the browser came in on another name for this server
@@ -202,7 +197,6 @@ function login(req) {
     const there = new URL("/auth/login", PUBLIC_ORIGIN);
     there.searchParams.set("next", next);
     there.searchParams.set("hop", "1");
-    if (ship) there.searchParams.set("consent", "ship");
     return redirect(there.href, { "Cache-Control": "no-store" });
   }
 
@@ -212,14 +206,14 @@ function login(req) {
     response_type: "code",
     client_id: CLIENT_ID,
     redirect_uri: `${PUBLIC_URL}/auth/callback`,
-    scope: ship ? `${SCOPES} ${SHIP_SCOPES}` : SCOPES,
+    scope: SCOPES,
     state,
   });
   const headers = new Headers({ Location: url.href, "Cache-Control": "no-store" });
   // Keep at most MAX_PENDING sign-ins in flight: drop the oldest.
   for (const old of pendingStates(req).slice(MAX_PENDING - 1)) headers.append("Set-Cookie", clearCookie(old.name));
   const exp = Date.now() + STATE_TTL * 1000;
-  headers.append("Set-Cookie", cookie(STATE_PREFIX + state.slice(0, 16), seal({ state, next, exp, ship }), STATE_TTL, "/auth"));
+  headers.append("Set-Cookie", cookie(STATE_PREFIX + state.slice(0, 16), seal({ state, next, exp }), STATE_TTL, "/auth"));
   return new Response(null, { status: 302, headers });
 }
 
@@ -297,8 +291,8 @@ async function callback(req) {
     VALUES (${user.sub}, ${user.name}, ${user.nickname}, ${user.email}, ${user.slackId}, ${user.verification}, ${user.yswsEligible})
     ON CONFLICT (sub) DO UPDATE SET name = excluded.name, nickname = excluded.nickname, email = excluded.email,
       slack_id = excluded.slack_id, verification = excluded.verification, ysws_eligible = excluded.ysws_eligible, updated_at = now()`;
-  // The ship consent: keep what the Unified YSWS submission needs, sealed.
-  if (match.ship) {
+  // Every sign-in refreshes what the Unified YSWS submission needs, sealed.
+  {
     const [line1, ...rest] = String(info.address?.street_address || "").split("\n");
     const identity = {
       givenName: info.given_name || null,
@@ -446,13 +440,13 @@ async function createReship(req, user) {
   return json({ reship: await one(id) }, 201);
 }
 
-// ---------- Identity (ship-time consent) ----------
+// ---------- Identity (from the last sign-in) ----------
 // What the Unified YSWS submission needs from Hack Club Auth, and what's
 // missing. The person sees their own details to confirm them.
 async function identityOf(sub) {
   const [u] = await sql`SELECT identity, identity_at FROM users WHERE sub = ${sub}`;
   const who = u && unlockIdentity(u.identity);
-  if (!who) return { identity: null, fresh: false, missing: [] };
+  if (!who) return { identity: null, missing: [] };
   const a = who.address || {};
   const missing = [
     !who.email && "email",
@@ -470,7 +464,7 @@ async function identityOf(sub) {
       : who.verification !== "verified"
         ? "unverified"
         : null;
-  return { identity: who, fresh: Date.now() - new Date(u.identity_at).getTime() < IDENTITY_TTL, missing, blocked, nameIssue };
+  return { identity: who, missing, blocked, nameIssue };
 }
 const NAME = /^[\p{L}\p{M}][\p{L}\p{M}'’ .-]*$/u;
 function nameProblem(given, family) {
@@ -514,8 +508,8 @@ async function media(id) {
 }
 
 // ---------- Shipping ----------
-// Ships a draft (or a reship Ari sent back for changes). Needs a fresh ship
-// consent, linked Hackatime projects, and the Unified YSWS fields. A ship takes
+// Ships a draft (or a reship Ari sent back for changes). Needs the details
+// from sign-in, linked Hackatime projects, and the Unified YSWS fields. A ship takes
 // a free slot, or joins the line.
 async function shipReship(req, user, id) {
   if (crossOrigin(req)) return json({ error: "Bad origin" }, 403);
@@ -526,7 +520,7 @@ async function shipReship(req, user, id) {
   if (!b) return json({ error: "Expected JSON." }, 400);
 
   const who = await identityOf(user.sub);
-  if (!who.identity || !who.fresh) return json({ error: "Confirm your details with Hack Club first.", code: "consent" }, 409);
+  if (!who.identity) return json({ error: "Sign in with Hack Club again to share your details.", code: "consent" }, 409);
   if (who.blocked)
     return json(
       {
