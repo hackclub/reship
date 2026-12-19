@@ -121,8 +121,8 @@ function page(title, message, status, actions = [{ href: "/", label: "Back to Re
 <meta name="robots" content="noindex">
 <title>${esc(title)} · Reship</title>
 <style>
-@font-face{font-family:Manrope;src:url("/assets/manrope-400.ttf") format("truetype");font-weight:400;font-display:swap}
-@font-face{font-family:Manrope;src:url("/assets/manrope-800.ttf") format("truetype");font-weight:800;font-display:swap}
+@font-face{font-family:Manrope;src:url("/assets/manrope-400.woff2") format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:Manrope;src:url("/assets/manrope-800.woff2") format("woff2");font-weight:800;font-display:swap}
 *{box-sizing:border-box}
 html,body{height:100%}
 body{margin:0;min-height:100vh;min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:24px;background:#171715;color:#ece2ca;font:400 16px/1.55 Manrope,system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
