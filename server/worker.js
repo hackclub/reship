@@ -6,7 +6,7 @@ import { randomBytes } from "node:crypto";
 import { sql } from "./db.js";
 import { fillSlots } from "./reships.js";
 import { ariReady, pollPhases, sendPending, withdraw } from "./ari.js";
-import { airtableReady, deleteRecord, syncDirty } from "./airtable.js";
+import { airtableBusy, airtableReady, deleteRecord, syncDirty } from "./airtable.js";
 
 const TICK = Number(process.env.WORKER_TICK_MS || 5000);
 let running = false;
@@ -25,7 +25,7 @@ async function runOutbox() {
         if (!ariReady()) continue;
         await withdraw(job.payload.externalId);
       } else if (job.kind === "airtable_delete") {
-        if (!airtableReady()) continue;
+        if (!airtableReady() || airtableBusy()) continue;
         await deleteRecord(job.payload.recordId);
       } else console.warn("outbox: unknown kind", job.kind);
       await sql`DELETE FROM outbox WHERE id = ${job.id}`;

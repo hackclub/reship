@@ -9,6 +9,7 @@ import { secret, lockToken, unlockToken, lockIdentity, unlockIdentity } from "./
 import { HOLDS_SLOT, fillSlots, getReship, ownReship, reshipId, slotState, toReship } from "./reships.js";
 import { ariReady, ariWebhookReady, handleWebhook } from "./ari.js";
 import { airtableReady, ensureFields, STATUS_LABELS } from "./airtable.js";
+import { airtableFetch } from "./airtable-queue.js";
 import { enqueue, startWorker, tick } from "./worker.js";
 
 const env = process.env;
@@ -795,29 +796,7 @@ const PROGRAM_FIELDS = {
   weighted: "Weighted–Total",
 };
 
-// Airtable allows this token 1 request a second, and locks it out for 30 s
-// after a 429. Every call goes through airtableFetch, one at a time, spaced
-// out, and waits out a lockout instead of making it longer.
-const AIRTABLE_GAP = 1100; // ms between request starts
-let airtableNext = 0; // earliest time the next request may start
-let airtableQueue = Promise.resolve();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-function airtableFetch(url) {
-  const run = airtableQueue.then(async () => {
-    const wait = airtableNext - Date.now();
-    if (wait > 0) await sleep(wait);
-    airtableNext = Date.now() + AIRTABLE_GAP;
-    const res = await fetch(url, {
-      headers: { Authorization: `Bearer ${AIRTABLE_PAT}` },
-      signal: AbortSignal.timeout(15e3),
-    });
-    if (res.status === 429)
-      airtableNext = Date.now() + Math.max(30, Number(res.headers.get("retry-after")) || 0) * 1000;
-    return res;
-  });
-  airtableQueue = run.catch(() => {});
-  return run;
-}
 
 async function fetchPrograms() {
   const records = [];
@@ -827,7 +806,7 @@ async function fetchPrograms() {
     url.searchParams.set("pageSize", "100");
     for (const f of Object.values(PROGRAM_FIELDS)) url.searchParams.append("fields[]", f);
     if (offset) url.searchParams.set("offset", offset);
-    const res = await airtableFetch(url);
+    const res = await airtableFetch(AIRTABLE_BASE, url, { headers: { Authorization: `Bearer ${AIRTABLE_PAT}` } });
     if (!res.ok) throw new Error(`Airtable ${res.status}`);
     const data = await res.json();
     records.push(...data.records);

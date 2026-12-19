@@ -3,9 +3,11 @@
 // the Unified YSWS DB when "Automation - Submit to Unified YSWS" is ticked.
 //
 // Postgres stays the source of truth: rows are written here, never read back.
-// Airtable allows 5 requests a second per base, so the worker sends at most
-// one batch of 10 per tick.
+// Every request goes through the shared Airtable queue (1 a second per base);
+// the worker sends at most one batch of 10 per tick and skips Airtable while
+// the base is locked out after a 429.
 import { sql } from "./db.js";
+import { airtableFetch, airtableLockedOut } from "./airtable-queue.js";
 import { unlockIdentity } from "./crypto.js";
 
 const env = process.env;
@@ -14,6 +16,7 @@ const PAT = env.RESHIP_AIRTABLE_PAT || "";
 const TABLE = env.RESHIP_AIRTABLE_TABLE || "YSWS Project Submission";
 const PUBLIC_URL = (env.PUBLIC_URL || "").replace(/\/$/, "");
 export const airtableReady = () => !!(BASE && PAT);
+export const airtableBusy = () => airtableLockedOut(BASE);
 
 // Reship's own columns, added next to the component's by ensureFields().
 export const STATUS_LABELS = {
@@ -44,10 +47,9 @@ const EXTRA_FIELDS = [
 ];
 
 async function api(path, init = {}) {
-  const res = await fetch(`https://api.airtable.com/v0/${path}`, {
+  const res = await airtableFetch(BASE, `https://api.airtable.com/v0/${path}`, {
     ...init,
     headers: { Authorization: `Bearer ${PAT}`, "Content-Type": "application/json", ...init.headers },
-    signal: AbortSignal.timeout(20e3),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -67,8 +69,10 @@ export async function ensureFields() {
   if (!table) throw new Error(`Airtable: no table "${TABLE}" in ${BASE}`);
   const have = new Set(table.fields.map((f) => f.name));
   for (const f of EXTRA_FIELDS.filter((f) => !have.has(f.name))) {
+    const add = () => api(`meta/bases/${BASE}/tables/${table.id}/fields`, { method: "POST", body: JSON.stringify(f) });
     try {
-      await api(`meta/bases/${BASE}/tables/${table.id}/fields`, { method: "POST", body: JSON.stringify(f) });
+      // After a 429 the queue waits out the lockout, so one retry is enough.
+      await add().catch((err) => (err.status === 429 ? add() : Promise.reject(err)));
       console.log(`airtable: added field "${f.name}"`);
     } catch (err) {
       console.error(`airtable: couldn't add field "${f.name}" (${err.message}); add it by hand as ${f.type}`);
@@ -148,7 +152,7 @@ export function fieldsFor(r, hackatimeId) {
 // Upserts up to 10 changed reships, matched on "Reship ID". Drafts never go
 // to Airtable.
 export async function syncDirty() {
-  if (!airtableReady()) return 0;
+  if (!airtableReady() || airtableBusy()) return 0;
   const rows = await sql`SELECT r.*, h.hackatime_id FROM reships r LEFT JOIN hackatime h ON h.user_sub = r.user_sub
     WHERE r.airtable_dirty AND r.status <> 'draft' ORDER BY r.updated_at LIMIT 10`;
   if (!rows.length) return 0;
@@ -175,7 +179,6 @@ export async function syncDirty() {
   } catch (err) {
     console.error("airtable: sync failed:", err.message);
     await sql`UPDATE reships SET airtable_error = ${err.message.slice(0, 500)} WHERE id = ANY(${sql.array(rows.map((r) => r.id))})`;
-    if (err.status === 429) await Bun.sleep(30e3);
     return 0;
   }
 }
