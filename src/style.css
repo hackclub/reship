@@ -785,6 +785,7 @@ input::placeholder {
   text-underline-offset: 4px;
 }
 .modal-link:hover { color: var(--ink); }
+.modal-link-inline { height: auto; padding: 0; font-size: inherit; }
 .modal :focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .modal h2:focus-visible, .home-head h1:focus-visible { outline: none; }
 
@@ -792,7 +793,8 @@ input::placeholder {
 .field[hidden] { display: none; }
 .field > span { font-size: 13px; font-weight: 600; color: #4a453b; }
 .field i { font-style: normal; font-weight: 400; color: #7a7363; }
-.field input {
+.field input,
+.field textarea {
   width: 100%;
   height: 46px;
   padding: 0 12px;
@@ -804,8 +806,33 @@ input::placeholder {
   font-size: 16px;
   caret-color: var(--orange);
 }
-.field input::placeholder { color: #8a8270; }
-.field input:focus { outline: none; border-color: var(--ink); box-shadow: 0 0 0 3px #f2532040; }
+.field textarea { height: auto; min-height: 112px; padding: 10px 12px; line-height: 1.5; resize: vertical; }
+.field input::placeholder,
+.field textarea::placeholder { color: #8a8270; }
+.field input:focus,
+.field textarea:focus { outline: none; border-color: var(--ink); box-shadow: 0 0 0 3px #f2532040; }
+
+/* ---------- Ship: screenshot picker ----------
+   A dashed paper well; once an image is in, it shows the image with the
+   prompt under it. */
+.shot {
+  position: relative;
+  display: grid;
+  place-items: center;
+  gap: 10px;
+  min-height: 168px;
+  padding: 16px;
+  border: 1.5px dashed #17171559;
+  border-radius: 8px;
+  background: #f8f3e7;
+  cursor: pointer;
+  transition: border-color 0.15s, background-color 0.15s;
+}
+.shot:hover, .shot.is-over { border-color: var(--ink); background: #fbf7ee; }
+.shot:focus-within { border-color: var(--ink); box-shadow: 0 0 0 3px #f2532040; }
+.shot input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+.shot img { display: block; max-width: 100%; max-height: 220px; border-radius: 4px; box-shadow: 0 1px 0 #17171526; }
+.shot-cta { font-size: 14px; font-weight: 600; color: #4a453b; text-decoration: underline; text-decoration-color: #4a453b66; text-underline-offset: 4px; }
 .field-hours input::-webkit-inner-spin-button,
 .field-hours input::-webkit-outer-spin-button { appearance: none; margin: 0; }
 .field-hours input { appearance: textfield; -moz-appearance: textfield; width: 9ch; height: 60px; font-size: 30px; font-weight: 800; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
@@ -969,6 +996,28 @@ input::placeholder {
 .rc-foot { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: -10px 0 -12px; }
 .rc-id { font-size: 11.5px; letter-spacing: 0.14em; color: #7a7363; font-variant-numeric: tabular-nums; }
 .rc-foot .modal-link { flex: none; padding-right: 0; }
+.rc-actions { display: flex; align-items: center; gap: 12px; }
+.rc-ship {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 7px;
+  background: var(--orange);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 800;
+  cursor: pointer;
+  transition: background-color 0.15s;
+}
+.rc-ship:hover { background: var(--orange-hover, #ff6b34); }
+.rc-ship svg { width: 14px; height: 14px; stroke-width: 2.4; }
+.rc-note { grid-column: 1 / -1; margin: 0; padding: 10px 12px; border-left: 3px solid #a3270d; background: #a3270d0d; font-size: 13.5px; line-height: 1.5; color: #3b372f; white-space: pre-line; }
+.reship-card.is-draft .rc-meta dd { color: #4a453b; }
+.rd-note { white-space: pre-line; font-weight: 400; }
 .home-empty { margin: 0; max-width: 46ch; font-size: 15.5px; line-height: 1.55; color: var(--cream); text-shadow: 0 1px 0 #0006; }
 
 /* ---------- One reship: details and cancelling ---------- */

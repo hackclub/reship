@@ -2,7 +2,9 @@
 //   flow  one modal at a time: three short explanations, four questions,
 //         then the shipping label to submit
 //   home  signed in: your reships; each opens to its details, where it
-//         can be cancelled
+//         can be shipped or cancelled
+//   ship  five pages from a saved label to review: details from Hack Club
+//         Auth, links, a screenshot, a description, then a slot or the line
 // Answers live in localStorage until the label is submitted, so the trip
 // through sign-in loses nothing.
 import { sound } from "./sound.js";
@@ -126,8 +128,23 @@ const ago = (iso) => {
   return dateFmt.format(new Date(iso));
 };
 const dateFmt = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" });
-const stageOf = (r) => (r.status === "fulfilled" ? "Fulfilled" : r.status === "reviewed" ? "Reviewed" : "In review");
-const dayOf = (r) => Math.min(Math.max((Date.now() - r.submittedAt) / DAY, 0), 7);
+const STAGES = {
+  draft: "Not shipped",
+  queued: "In line",
+  review: "In review",
+  changes: "Needs changes",
+  approved: "Approved",
+  rejected: "Rejected",
+  fulfilled: "Fulfilled",
+};
+const stageOf = (r) => (r.status === "queued" && r.position ? `#${r.position} in line` : STAGES[r.status] || "In review");
+// The 7-day clock runs while a reship holds a review slot.
+const clockRuns = (r) => ["review", "changes", "approved"].includes(r.status) && r.shippedAt;
+const dayOf = (r) => (r.shippedAt ? Math.min(Math.max((Date.now() - r.shippedAt) / DAY, 0), 7) : 0);
+const canShip = (r) => r.status === "draft" || r.status === "changes";
+const SHIP_STEPS = ["ship-who", "ship-links", "ship-shot", "ship-about", "ship-go"];
+const SHIP = "reship-ship";
+const looksLikeRepo = (u) => /^https?:\/\/(www\.)?(github\.com|gitlab\.com|codeberg\.org|bitbucket\.org)\/[^/]+\/[^/]+/i.test(u || "");
 const $ = (root, sel) => root.querySelector(sel);
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const arrow = '<svg aria-hidden="true"><use href="#arrow" /></svg>';
@@ -222,7 +239,7 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
   function view(name) {
     desk.dataset.view = name;
     onLayout?.();
-    if (name === "home") renderHome();
+    if (name === "home") (afterLink = null), renderHome();
     syncReset();
   }
 
@@ -274,6 +291,12 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
   }
   desk.addEventListener("click", (e) => {
     if (e.target.closest("[data-action=new]")) startNew();
+    const shipBtn = e.target.closest("[data-action=ship]");
+    if (shipBtn) {
+      const r = reships.find((x) => x.id === shipBtn.dataset.id);
+      if (r) sound.tick(), startShip(r);
+      return;
+    }
     // A card opens its details: the Details button, or anywhere on the card
     // that isn't a control of its own.
     const card = e.target.closest(".reship-card");
@@ -434,25 +457,26 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
     }),
     label: () => {
       const user = getUser();
-      const due = dateFmt.format(new Date(Date.now() + 7 * DAY));
       return {
         title: "Your shipping label",
         wide: true,
         body: `${shippingLabel(draft, trackingId(draft), user, trackedSeconds() == null ? null : htHours(trackedSeconds()))}
-          <p class="modal-aside">Reviewed and fulfilled by <b>${due}</b> if you submit today.${user ? "" : " You’ll sign in with Hack Club, then come straight back."}</p>
+          <p class="modal-aside">Save it, then ship it when you’re ready: shipping asks for the code, a playable link and a screenshot.${user ? "" : " You’ll sign in with Hack Club, then come straight back."}</p>
           <p class="modal-error" role="alert" hidden></p>`,
-        primary: user ? "Submit" : "Sign in to submit",
+        primary: user ? "Save label" : "Sign in to save",
         next: () => (getUser() ? submit() : signIn()),
       };
     },
     done: (r) => ({
-      title: "Submitted",
+      title: "Label saved",
       wide: true,
       body: `${shippingLabel(r, r.id, getUser(), r.trackedHours)}
-        <p class="modal-aside">Reviewed and fulfilled by <b>${dateFmt.format(new Date(r.dueAt))}</b>.</p>`,
-      primary: "See your reships",
+        <p class="modal-aside">Ready to send it? Shipping takes one of Reship’s review slots, and your 7 days start then. It can also wait on your dashboard.</p>`,
+      primary: "Ship it now",
       back: false,
-      next: () => view("home"),
+      next: () => startShip(r),
+      later: () => view("home"),
+      laterLabel: "Ship it later",
     }),
     details: (r) => detailsStep(r),
   };
@@ -460,6 +484,7 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
   // ---------- One reship: details, and cancelling it ----------
   function detailsStep(r) {
     const fulfilled = r.status === "fulfilled";
+    const locked = r.status === "approved" || fulfilled;
     const day = Math.floor(dayOf(r));
     const full = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric" });
     return {
@@ -467,23 +492,27 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
       wide: true,
       back: false,
       backAction: () => view("home"),
-      primary: "Done",
+      primary: canShip(r) ? (r.status === "changes" ? "Ship it again" : "Ship it") : "Done",
       valid: () => true,
-      next: () => view("home"),
+      next: () => (canShip(r) ? startShip(r) : view("home")),
       body: `${shippingLabel(r, r.id, getUser(), r.trackedHours)}
         <dl class="rd-facts">
-          <div><dt>Status</dt><dd>${esc(stageOf(r))}${fulfilled ? "" : `, day ${day} of 7`}</dd></div>
-          <div><dt>Submitted</dt><dd>${esc(full.format(new Date(r.submittedAt)))}</dd></div>
-          <div><dt>Due</dt><dd>${esc(full.format(new Date(r.dueAt)))}</dd></div>
+          <div><dt>Status</dt><dd>${esc(r.phase || stageOf(r))}${clockRuns(r) ? `, day ${day} of 7` : ""}</dd></div>
+          ${r.note ? `<div><dt>Reviewer</dt><dd class="rd-note">${esc(r.note)}</dd></div>` : ""}
+          ${r.approvedHours != null ? `<div><dt>Approved</dt><dd>${esc(fmtHours(r.approvedHours))}, ${money.format(r.approvedValue)}</dd></div>` : ""}
+          <div><dt>${r.shippedAt ? "Shipped" : "Saved"}</dt><dd>${esc(full.format(new Date(r.shippedAt || r.createdAt)))}</dd></div>
+          ${r.dueAt && clockRuns(r) ? `<div><dt>Due</dt><dd>${esc(full.format(new Date(r.dueAt)))}</dd></div>` : ""}
+          ${r.codeUrl ? `<div><dt>Code</dt><dd><a href="${esc(r.codeUrl)}" target="_blank" rel="noopener">${esc(host(r.codeUrl))}</a></dd></div>` : ""}
+          ${r.playableUrl ? `<div><dt>Playable</dt><dd><a href="${esc(r.playableUrl)}" target="_blank" rel="noopener">${esc(host(r.playableUrl))}</a></dd></div>` : ""}
           <div><dt>Hackatime</dt><dd>${r.hackatimeProjects?.length
             ? esc(r.hackatimeProjects.join(", "))
             : `Not linked yet <button type="button" class="modal-link" data-action="link" data-id="${esc(r.id)}">Link Hackatime</button>`}</dd></div>
           ${r.wishUrl ? `<div><dt>Reward link</dt><dd><a href="${esc(r.wishUrl)}" target="_blank" rel="noopener">${esc(host(r.wishUrl))}</a></dd></div>` : ""}
         </dl>
-        ${fulfilled
-          ? `<p class="modal-aside">Fulfilled reships stay on record.</p>`
+        ${locked
+          ? `<p class="modal-aside">${fulfilled ? "Fulfilled reships stay on record." : "Approved: your reward is on its way."}</p>`
           : `<div class="rd-cancel">
-              <p class="modal-aside">Changed your mind? Cancelling withdraws it from review and deletes it.</p>
+              <p class="modal-aside">Changed your mind? Cancelling ${r.status === "draft" ? "deletes this label" : "withdraws it from review and deletes it"}.</p>
               <button type="button" class="rd-delete">Cancel and delete</button>
             </div>`}
         <p class="modal-error" role="alert" hidden></p>`,
@@ -536,6 +565,268 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
     }
   }
 
+  // ---------- Shipping ----------
+  // The answers live in localStorage (one reship at a time), so the trip to
+  // Hack Club Auth for the ship consent loses nothing.
+  let ship = store.get(SHIP, null);
+  const saveShip = () => store.set(SHIP, ship);
+  // { identity, fresh, missing, blocked } from /api/identity; null until loaded.
+  let who = null;
+  let slots = null;
+  const loadWho = () =>
+    fetch("/api/identity", { credentials: "same-origin" })
+      .then((r) => (r.ok ? r.json() : { identity: null }))
+      .catch(() => ({ identity: null, error: true }))
+      .then((d) => (who = d));
+  const loadSlots = () =>
+    fetch("/api/slots", { credentials: "same-origin" })
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null)
+      .then((d) => (slots = d));
+  const shipFor = (r) => reships.find((x) => x.id === r.id) || r;
+  function startShip(r) {
+    if (!ship || ship.id !== r.id)
+      ship = {
+        id: r.id,
+        codeUrl: r.codeUrl || (looksLikeRepo(r.projectUrl) ? r.projectUrl : ""),
+        playableUrl: r.playableUrl || (r.projectUrl && !looksLikeRepo(r.projectUrl) ? r.projectUrl : ""),
+        description: r.description || "",
+        screenshot: r.screenshot ? r.screenshot.split("/").pop() : null,
+      };
+    saveShip();
+    who = null;
+    loadSlots();
+    view("flow");
+    show("ship-who", { data: r });
+  }
+  const consent = (r) => {
+    store.set("reship-ship-resume", r.id);
+    location.assign("/auth/login?consent=ship&next=/dashboard");
+  };
+  const hcaLink = '<a href="https://auth.hackclub.com" target="_blank" rel="noopener">Hack Club Auth</a>';
+  const MISSING = { email: "email", name: "first and last name", slack: "Slack account", birthday: "birthday", address: "mailing address" };
+  const listOf = (xs) => (xs.length < 2 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs.at(-1)}`);
+
+  function shipWho(r) {
+    const out = { title: "Your details from Hack Club", backAction: () => (r.status === "draft" ? view("home") : show("details", { dir: -1, data: r })) };
+    const why = `<p>Every project Reship pays out goes into Hack Club’s YSWS database with your name, email, mailing address and birthday. Reship reads them from ${hcaLink}, so they match your verified account.</p>`;
+    if (!who)
+      return { ...out, body: `<p class="modal-aside ht-wait">Checking your Hack Club account…</p>`, valid: () => false, bind: () => loadWho().then(() => current === "ship-who" && show("ship-who", { dir: 0, data: r })) };
+    if (!who.identity || !who.fresh)
+      return {
+        ...out,
+        body: `${why}<p class="modal-aside">Hack Club Auth will ask you to share them with Reship, then bring you straight back. Your answers so far are saved.</p>`,
+        primary: "Continue with Hack Club",
+        valid: () => true,
+        next: () => consent(r),
+      };
+    if (who.blocked)
+      return {
+        ...out,
+        title: who.blocked === "ineligible" ? "Reship can’t take this one" : "Verify your identity first",
+        body:
+          who.blocked === "ineligible"
+            ? `<p>Hack Club Auth says your account isn’t eligible for YSWS programs, so Reship can’t pay out for it. If that’s wrong, ask in #identity-help on Slack.</p>`
+            : `<p>YSWS payouts need a verified identity. Finish verifying on ${hcaLink} (it usually takes a day or two), then check again.</p>`,
+        primary: "Check again",
+        valid: () => who.blocked !== "ineligible",
+        next: () => consent(r),
+      };
+    if (who.missing.length)
+      return {
+        ...out,
+        title: "A few details are missing",
+        body: `<p>Your Hack Club account has no ${esc(listOf(who.missing.map((m) => MISSING[m] || m)))}. Add ${who.missing.length > 1 ? "them" : "it"} on ${hcaLink}, then check again.</p>`,
+        primary: "Check again",
+        valid: () => true,
+        next: () => consent(r),
+      };
+    if (who.nameIssue)
+      return {
+        ...out,
+        title: "Your full name, please",
+        body:
+          who.nameIssue === "initial"
+            ? `<p>Your last name on ${hcaLink} is only an initial (${esc(who.identity.familyName)}). The YSWS database needs your full last name. Preferred names are fine. Update it there, then check again.</p>`
+            : `<p>Your name on ${hcaLink} (${esc(`${who.identity.givenName} ${who.identity.familyName}`)}) doesn’t look like a real first and last name, which the YSWS database needs. Preferred names are fine. Update it there, then check again.</p>`,
+        primary: "Check again",
+        valid: () => true,
+        next: () => consent(r),
+      };
+    const i = who.identity;
+    const a = i.address || {};
+    return {
+      ...out,
+      body: `<dl class="rd-facts">
+          <div><dt>Name</dt><dd>${esc(`${i.givenName} ${i.familyName}`)}</dd></div>
+          <div><dt>Email</dt><dd>${esc(i.email)}</dd></div>
+          <div><dt>Address</dt><dd>${[a.line1, a.line2, [a.city, a.region, a.postalCode].filter(Boolean).join(", "), a.country].filter(Boolean).map(esc).join("<br />")}</dd></div>
+          <div><dt>Birthday</dt><dd>${esc(new Intl.DateTimeFormat("en-US", { dateStyle: "long", timeZone: "UTC" }).format(new Date(i.birthdate)))}</dd></div>
+        </dl>
+        <p class="modal-aside">Something wrong? Change it on ${hcaLink}, then <button type="button" class="modal-link modal-link-inline ship-recheck">check again</button>.</p>`,
+      valid: () => true,
+      bind: (root) => $(root, ".ship-recheck").addEventListener("click", () => consent(r)),
+    };
+  }
+
+  const shipSteps = {
+    "ship-who": shipWho,
+    "ship-links": (r) => ({
+      title: "Where can we see it?",
+      body: `<label class="field"><span>Code</span>
+          <input name="codeUrl" inputmode="url" autocomplete="off" placeholder="github.com/you/project" value="${esc(ship.codeUrl)}" /></label>
+        <p class="modal-aside">A public repo with a README and its commit history.</p>
+        <label class="field"><span>Try it out</span>
+          <input name="playableUrl" inputmode="url" autocomplete="off" placeholder="you.github.io/project" value="${esc(ship.playableUrl)}" /></label>
+        <p class="modal-aside">Somewhere anyone can use it without building it: a website, a download, or a video for hardware. Not a source-only release.</p>`,
+      valid: () => validUrl(ship.codeUrl) && validUrl(ship.playableUrl),
+      bind(root, sync) {
+        const [code, play] = root.querySelectorAll("input");
+        code.addEventListener("input", () => ((ship.codeUrl = withScheme(code.value)), saveShip(), sync()));
+        play.addEventListener("input", () => ((ship.playableUrl = withScheme(play.value)), saveShip(), sync()));
+      },
+    }),
+    "ship-shot": (r) => ({
+      title: "A screenshot of it",
+      body: `<label class="shot${ship.screenshot ? " has-shot" : ""}">
+          <input type="file" accept="image/png,image/jpeg,image/webp" />
+          ${ship.screenshot ? `<img src="/media/${esc(ship.screenshot)}" alt="Your screenshot" />` : ""}
+          <span class="shot-cta">${ship.screenshot ? "Choose another" : "Choose an image, or drop it here"}</span>
+        </label>
+        <p class="modal-aside shot-note" aria-live="polite">PNG, JPEG or WebP, up to 5 MB. Show it running; no GIFs.</p>`,
+      valid: () => !!ship.screenshot && !busy,
+      bind(root, sync) {
+        const zone = $(root, ".shot");
+        const input = $(root, "input");
+        const note = $(root, ".shot-note");
+        const upload = async (file) => {
+          if (!file) return;
+          if (file.size > 5 * 1024 * 1024) return void ((note.textContent = "That image is over 5 MB."), note.classList.add("modal-error"));
+          busy = true;
+          sync();
+          note.classList.remove("modal-error");
+          note.textContent = "Uploading…";
+          try {
+            const res = await fetch("/api/screenshots", { method: "POST", credentials: "same-origin", headers: { "Content-Type": file.type || "application/octet-stream" }, body: file });
+            const d = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(d.error || "Couldn’t upload that image.");
+            ship.screenshot = d.id;
+            saveShip();
+            busy = false;
+            sound.tick();
+            show("ship-shot", { dir: 0, data: r });
+          } catch (err) {
+            busy = false;
+            note.textContent = err.message;
+            note.classList.add("modal-error");
+            sync();
+          }
+        };
+        input.addEventListener("change", () => upload(input.files[0]));
+        zone.addEventListener("dragover", (e) => (e.preventDefault(), zone.classList.add("is-over")));
+        zone.addEventListener("dragleave", () => zone.classList.remove("is-over"));
+        zone.addEventListener("drop", (e) => {
+          e.preventDefault();
+          zone.classList.remove("is-over");
+          upload(e.dataTransfer.files[0]);
+        });
+      },
+    }),
+    "ship-about": (r) => {
+      const cur = shipFor(r);
+      const linked = cur.hackatimeProjects?.length > 0;
+      return {
+        title: "What does it do?",
+        body: `<label class="field"><span>Description</span>
+            <textarea name="description" rows="4" maxlength="2000" placeholder="What it is, what it’s built with, and the parts you’re proudest of.">${esc(ship.description)}</textarea></label>
+          ${linked
+            ? `<p class="modal-aside">Hackatime: ${esc(cur.hackatimeProjects.join(", "))}${cur.trackedHours != null ? `, ${esc(fmtHours(cur.trackedHours))} tracked` : ""}.</p>`
+            : `<p class="modal-aside rc-ht is-missing"><span>Reviewers check your hours on Hackatime, so link it before shipping.</span>
+                <button type="button" class="modal-link ship-link-ht">Link Hackatime</button></p>`}`,
+        valid: () => !!ship.description.trim() && linked,
+        bind(root, sync) {
+          const area = $(root, "textarea");
+          area.addEventListener("input", () => ((ship.description = area.value), saveShip(), sync()));
+          $(root, ".ship-link-ht")?.addEventListener("click", () => {
+            sound.tick();
+            afterLink = (updated) => show("ship-about", { dir: 0, data: updated });
+            loadHackatime();
+            show("link", { data: cur });
+          });
+        },
+      };
+    },
+    "ship-go": (r) => {
+      const again = r.status === "changes";
+      const open = again || (slots && slots.free > 0);
+      const due = dateFmt.format(new Date(Date.now() + 7 * DAY));
+      return {
+        title: again ? "Ship it again" : "Ready to ship",
+        wide: true,
+        body: `${shippingLabel(shipFor(r), r.id, who?.identity?.name ? { ...getUser(), name: who.identity.name } : getUser(), shipFor(r).trackedHours)}
+          <p class="modal-aside ship-slots">${
+            !slots && !again
+              ? "Checking for a free slot…"
+              : open
+                ? `${again ? "It keeps its slot." : "A review slot is open."} Reviewed and fulfilled by <b>${due}</b>.`
+                : `All ${slots.slots} review slots are taken. You’ll be <b>#${slots.queued + 1}</b> in line, and your 7 days start when a slot opens.`
+          }</p>
+          <p class="modal-error" role="alert" hidden></p>`,
+        primary: open || !slots ? (again ? "Ship it again" : "Ship it") : "Join the line",
+        valid: () => !!slots || again,
+        bind: () => {
+          if (!slots && !again) loadSlots().then(() => current === "ship-go" && show("ship-go", { dir: 0, data: r }));
+        },
+        next: () => doShip(r),
+      };
+    },
+    shipped: (r) => ({
+      title: r.status === "queued" ? "You’re in line" : "Shipped",
+      body:
+        r.status === "queued"
+          ? `<p>You’re <b>#${r.position || 1}</b> for the next review slot. When one opens, review starts and your 7 days begin. Your dashboard shows where you stand.</p>`
+          : `<p>It’s with the reviewers now. You’ll hear back by <b>${dateFmt.format(new Date(r.dueAt))}</b>, and your dashboard shows each step.</p>`,
+      primary: "See your reships",
+      back: false,
+      next: () => view("home"),
+    }),
+  };
+  Object.assign(steps, shipSteps);
+
+  async function doShip(r) {
+    busy = true;
+    const go = $(modal, ".modal-go");
+    const label = $(go, "span");
+    const was = label.textContent;
+    go.disabled = true;
+    label.textContent = "Shipping…";
+    try {
+      const res = await fetch(`/api/reships/${encodeURIComponent(r.id)}/ship`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ codeUrl: ship.codeUrl, playableUrl: ship.playableUrl, description: ship.description.trim(), screenshot: ship.screenshot }),
+      });
+      const d = await res.json().catch(() => ({}));
+      busy = false;
+      if (d.code === "consent" || d.code === "missing" || d.code === "unverified" || d.code === "ineligible") return (who = null), show("ship-who", { dir: -1, data: r });
+      if (d.code === "hackatime") return show("ship-about", { dir: -1, data: r });
+      if (!res.ok) throw new Error(d.fields ? `Check the ${d.fields.join(", ")} and try again.` : d.error || "Couldn’t ship it.");
+      reships = reships.map((x) => (x.id === r.id ? d.reship : x));
+      ship = null;
+      saveShip();
+      sound.stamp(false);
+      show("shipped", { data: d.reship });
+    } catch (err) {
+      busy = false;
+      go.disabled = false;
+      label.textContent = was;
+      const e = $(modal, ".modal-error");
+      e.hidden = false;
+      e.textContent = err.message;
+    }
+  }
+
   // ---------- Hackatime ----------
   // Seconds Hackatime tracked on the picked projects, or null if unknown.
   function trackedSeconds(names = draft.hackatime) {
@@ -559,7 +850,7 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
     const again = () => ((ht = null), loadHackatime(true), show(here, { dir: 0, data: r }));
     // Every state can be put off: the flow moves on, a card goes back home.
     const later = r
-      ? { back: false, backAction: () => view("home") }
+      ? { back: false, backAction: () => (afterLink ? afterLink(r) : view("home")) }
       : { later: () => ((draft.hackatime = []), (draft.htLater = true), save(), show("hours")) };
     const why = `<p>We check every project’s hours against ${htLink}, the coding-time tracker Hack Club runs. Reship only reads your projects and their time.</p>`;
     const title = r ? `Link Hackatime to ${r.project}` : "Connect Hackatime";
@@ -687,6 +978,8 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
   }
 
   const linkSel = {};
+  // Where linking Hackatime to a saved reship returns to (the ship flow), or home.
+  let afterLink = null;
   async function linkReship(r, names) {
     busy = true;
     const go = $(modal, ".modal-go");
@@ -705,7 +998,9 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
       delete linkSel[r.id];
       busy = false;
       sound.stamp(false);
-      view("home");
+      const then = afterLink;
+      afterLink = null;
+      then ? then(data.reship) : view("home");
     } catch (err) {
       busy = false;
       go.disabled = false;
@@ -915,10 +1210,13 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
     const s = steps[id](data);
     const inIntro = INTRO.indexOf(id);
     const inAsk = QUESTIONS.indexOf(id);
-    const count = inIntro >= 0 ? `${inIntro + 1} of 3` : inAsk >= 0 ? `${inAsk + 1} of ${QUESTIONS.length}` : "";
+    const inShip = SHIP_STEPS.indexOf(id);
+    const seq = inShip >= 0 ? SHIP_STEPS : ORDER;
+    const count =
+      inIntro >= 0 ? `${inIntro + 1} of 3` : inAsk >= 0 ? `${inAsk + 1} of ${QUESTIONS.length}` : inShip >= 0 ? `${inShip + 1} of ${SHIP_STEPS.length}` : "";
     const toHome = !s.backAction && backHome(id);
     if (toHome) s.backAction = () => view("home");
-    const backTo = s.back === false || toHome ? null : ORDER[ORDER.indexOf(id) - 1];
+    const backTo = s.back === false || toHome ? null : seq[seq.indexOf(id) - 1];
     const hasBack = !!(backTo || s.backAction);
     const skip = inIntro >= 0 && inIntro < 2;
 
@@ -948,12 +1246,12 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
       if (!valid() || busy) return;
       sound.tick();
       if (s.next) return s.next();
-      show(ORDER[ORDER.indexOf(id) + 1]);
+      show(seq[seq.indexOf(id) + 1], { data });
     });
     $(form, ".modal-back")?.addEventListener("click", () => {
       sound.tick();
       if (s.backAction) s.backAction();
-      else show(backTo, { dir: -1 });
+      else show(backTo, { dir: -1, data });
     });
     $(form, "[data-later]")?.addEventListener("click", () => {
       sound.tick();
@@ -975,7 +1273,7 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
     const enter = () => {
       modal.replaceChildren(next);
       onLayout?.();
-      const field = [...next.querySelectorAll("input")].find((i) => !i.closest("[hidden]"));
+      const field = [...next.querySelectorAll("input:not([type=file]), textarea")].find((i) => !i.closest("[hidden]"));
       (field || next.querySelector("h2")).focus({ preventScroll: true });
       if (!reduce && dir)
         next.animate(
@@ -1006,7 +1304,7 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
     busy = true;
     const label = $(modal, ".modal-go span");
     $(modal, ".modal-go").disabled = true;
-    label.textContent = "Submitting…";
+    label.textContent = "Saving…";
     try {
       const res = await fetch("/api/reships", {
         method: "POST",
@@ -1023,7 +1321,7 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
         }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || "We couldn’t submit your label.");
+      if (!res.ok) throw new Error(data.error || "We couldn’t save your label.");
       reships = [data.reship, ...reships];
       draft = {};
       save();
@@ -1033,7 +1331,7 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
     } catch (err) {
       busy = false;
       $(modal, ".modal-go").disabled = false;
-      label.textContent = "Submit";
+      label.textContent = "Save label";
       const e = $(modal, ".modal-error");
       e.hidden = false;
       e.textContent = `${err.message} Your answers are saved, so you can try again.`;
@@ -1047,30 +1345,39 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
     $(desk, "#greeting").textContent = first ? `Hey, ${first}.` : "Hey there.";
     const list = $(desk, "#reship-list");
     if (!reships.length) {
-      list.innerHTML = `<p class="home-empty">Nothing in review right now. Start a new reship when you have a project waiting.</p>`;
+      list.innerHTML = `<p class="home-empty">Nothing here yet. Start a new reship when you have a project waiting.</p>`;
       return;
     }
+    const meta = (r) => {
+      if (r.status === "draft") return `<div><dt>Status</dt><dd>Not shipped</dd></div><div><dt>Value</dt><dd>${money.format(r.value)}</dd></div>`;
+      if (r.status === "queued") return `<div><dt>Status</dt><dd>${esc(stageOf(r))}</dd></div><div><dt>Value</dt><dd>${money.format(r.value)}</dd></div>`;
+      const value = r.approvedValue != null ? r.approvedValue : r.value;
+      return `<div><dt>Status</dt><dd>${esc(stageOf(r))}</dd></div>
+        ${clockRuns(r) ? `<div><dt>Due</dt><dd>${dateFmt.format(new Date(r.dueAt))}</dd></div>` : ""}
+        <div><dt>${r.approvedValue != null ? "Approved" : "Value"}</dt><dd>${money.format(value)}</dd></div>`;
+    };
+    const action = (r) =>
+      canShip(r)
+        ? `<button type="button" class="rc-ship" data-action="ship" data-id="${esc(r.id)}">${r.status === "changes" ? "Ship it again" : "Ship it"} ${arrow}</button>`
+        : "";
     list.innerHTML = reships
       .map((r) => {
-        const stage = stageOf(r);
         const elapsed = dayOf(r);
-        return `<article class="reship-card paper" data-id="${esc(r.id)}">
+        return `<article class="reship-card paper is-${esc(r.status)}" data-id="${esc(r.id)}">
           <div class="rc-main">
             <h2>${esc(r.project)}</h2>
             <p>${esc(r.program)} ${arrow} ${esc(r.wish)}</p>
           </div>
-          <dl class="rc-meta">
-            <div><dt>Status</dt><dd>${stage}</dd></div>
-            <div><dt>Due</dt><dd>${dateFmt.format(new Date(r.dueAt))}</dd></div>
-            <div><dt>Value</dt><dd>${money.format(r.value)}</dd></div>
-          </dl>
-          <div class="rc-clock" role="img" aria-label="Day ${Math.floor(elapsed)} of 7"><span style="--t:${(elapsed / 7).toFixed(3)}"></span></div>
+          <dl class="rc-meta">${meta(r)}</dl>
+          ${clockRuns(r) ? `<div class="rc-clock" role="img" aria-label="Day ${Math.floor(elapsed)} of 7"><span style="--t:${(elapsed / 7).toFixed(3)}"></span></div>` : ""}
+          ${r.status === "review" && r.phase ? `<p class="rc-ht">${esc(r.phase)}</p>` : ""}
+          ${r.note && (r.status === "changes" || r.status === "rejected") ? `<p class="rc-note">${esc(r.note)}</p>` : ""}
           ${r.hackatimeProjects?.length
             ? `<p class="rc-ht">${r.trackedHours != null ? `${esc(fmtHours(r.trackedHours))} on Hackatime` : "Hackatime linked"}</p>`
             : `<p class="rc-ht is-missing"><span>Hackatime not linked yet</span>
                 <button type="button" class="modal-link" data-action="link" data-id="${esc(r.id)}">Link Hackatime</button></p>`}
           <p class="rc-foot"><span class="rc-id">${esc(r.id)}</span>
-            <button type="button" class="modal-link" data-action="details" data-id="${esc(r.id)}">Details</button></p>
+            <span class="rc-actions"><button type="button" class="modal-link" data-action="details" data-id="${esc(r.id)}">Details</button>${action(r)}</span></p>
         </article>`;
       })
       .join("");
@@ -1098,6 +1405,13 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
             view("flow");
             return show("link", { data: r });
           }
+        }
+        // Back from the ship consent on Hack Club Auth: carry on shipping.
+        const resumeShip = store.get("reship-ship-resume", null);
+        if (resumeShip) {
+          store.set("reship-ship-resume", null);
+          const r = reships.find((x) => x.id === resumeShip);
+          if (r && canShip(r)) return startShip(r);
         }
         // Back from connecting Hackatime: carry on where they left off.
         if (draft.resume) {

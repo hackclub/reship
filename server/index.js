@@ -1,8 +1,15 @@
 // Reship server: serves the built site, signs people in with Hack Club Auth
-// (OpenID Connect, authorization-code flow) and guards the dashboard.
-import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+// (OpenID Connect, authorization-code flow), stores reships in Postgres, and
+// runs the ship pipeline: a slot (or a place in line), review on Ari, and a
+// mirror in Reship's Airtable base for the Unified YSWS submission.
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { join, normalize } from "node:path";
-import { SQL } from "bun";
+import { sql, migrate, setSetting } from "./db.js";
+import { secret, lockToken, unlockToken, lockIdentity, unlockIdentity } from "./crypto.js";
+import { HOLDS_SLOT, fillSlots, getReship, ownReship, reshipId, slotState, toReship } from "./reships.js";
+import { ariReady, ariWebhookReady, handleWebhook } from "./ari.js";
+import { airtableReady, ensureFields, STATUS_LABELS } from "./airtable.js";
+import { enqueue, startWorker, tick } from "./worker.js";
 
 const env = process.env;
 const PORT = Number(env.PORT || 8787);
@@ -10,10 +17,15 @@ const PUBLIC_URL = (env.PUBLIC_URL || `http://127.0.0.1:${PORT}`).replace(/\/$/,
 const CLIENT_ID = env.HCA_CLIENT_ID || "";
 const CLIENT_SECRET = env.HCA_CLIENT_SECRET || "";
 const SCOPES = env.HCA_SCOPES || "openid profile email slack_id verification_status";
-const SESSION_SECRET = env.SESSION_SECRET || "";
+// Asked for only when shipping (a second consent), so Reship holds address
+// and birthday just for people who ship. Needs an "HQ official" HCA app.
+const SHIP_SCOPES = env.HCA_SHIP_SCOPES || "address birthdate";
 const DIST = join(import.meta.dir, "..", "dist");
 const SECURE = PUBLIC_URL.startsWith("https://");
-const GUARANTEE_DAYS = 7;
+// Slack IDs or Hack Club Auth subs allowed into /admin, comma-separated.
+const ADMINS = new Set((env.RESHIP_ADMINS || "").split(",").map((v) => v.trim()).filter(Boolean));
+// The ship consent is trusted for this long before it's asked again.
+const IDENTITY_TTL = 24 * 3600e3;
 // Program list: the YSWS Programs table of Hack Club's unified Airtable base.
 const AIRTABLE_PAT = env.AIRTABLE_PAT || "";
 const AIRTABLE_BASE = env.AIRTABLE_BASE || "app3A5kJwYqxMLOgh";
@@ -25,67 +37,7 @@ const HACKATIME_CLIENT_ID = env.HACKATIME_CLIENT_ID || "";
 const HACKATIME_CLIENT_SECRET = env.HACKATIME_CLIENT_SECRET || "";
 const hackatimeReady = () => !!(HACKATIME_CLIENT_ID && HACKATIME_CLIENT_SECRET);
 
-// ---------- Storage: Postgres (DATABASE_URL; Orchard databases reship-dev / reship-prod) ----------
-const DATABASE_URL = env.DATABASE_URL || "";
-if (!DATABASE_URL) throw new Error("DATABASE_URL is required (see README: Database)");
-const sql = new SQL(DATABASE_URL);
-await sql`CREATE TABLE IF NOT EXISTS reships (
-  id TEXT PRIMARY KEY,
-  user_sub TEXT NOT NULL,
-  program TEXT NOT NULL,
-  project TEXT NOT NULL,
-  project_url TEXT NOT NULL,
-  hours DOUBLE PRECISION NOT NULL,
-  wish TEXT NOT NULL,
-  wish_url TEXT,
-  status TEXT NOT NULL DEFAULT 'submitted',
-  submitted_at BIGINT NOT NULL,
-  due_at BIGINT NOT NULL,
-  hackatime_projects TEXT,
-  tracked_seconds DOUBLE PRECISION
-)`;
-await sql`CREATE INDEX IF NOT EXISTS reships_user ON reships (user_sub, submitted_at DESC)`;
-// One Hackatime connection per Hack Club account. The token is encrypted at
-// rest; it can only read (scope "profile read").
-await sql`CREATE TABLE IF NOT EXISTS hackatime (
-  user_sub TEXT PRIMARY KEY,
-  token TEXT NOT NULL,
-  hackatime_id TEXT,
-  slack_id TEXT,
-  trust_level TEXT,
-  connected_at BIGINT NOT NULL
-)`;
-// Small cache for data fetched from elsewhere (the Airtable program list).
-await sql`CREATE TABLE IF NOT EXISTS cache (
-  key TEXT PRIMARY KEY,
-  value TEXT NOT NULL,
-  fetched_at BIGINT NOT NULL
-)`;
-// Always scoped to the owner: a missing sub matches nothing instead of every row.
-const getReship = async (id, sub) =>
-  typeof sub === "string" && sub
-    ? (await sql`SELECT * FROM reships WHERE id = ${id} AND user_sub = ${sub}`)[0]
-    : undefined;
-const listReships = (sub) => sql`SELECT * FROM reships WHERE user_sub = ${sub} ORDER BY submitted_at DESC`;
-const num = (v) => (v == null ? null : Number(v));
-const toReship = (r) => ({
-  id: r.id,
-  program: r.program,
-  project: r.project,
-  projectUrl: r.project_url,
-  hours: Number(r.hours),
-  value: Number(r.hours) * 5,
-  wish: r.wish,
-  wishUrl: r.wish_url,
-  status: r.status,
-  submittedAt: num(r.submitted_at),
-  dueAt: num(r.due_at),
-  hackatimeProjects: r.hackatime_projects ? JSON.parse(r.hackatime_projects) : [],
-  trackedHours: r.tracked_seconds == null ? null : Math.round(Number(r.tracked_seconds) / 360) / 10,
-});
-const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-const reshipId = () =>
-  "RS-" + [...randomBytes(6)].map((b) => ALPHABET[b % ALPHABET.length]).join("");
+await migrate();
 
 // From https://auth.hackclub.com/.well-known/openid-configuration
 const HCA = {
@@ -103,10 +55,6 @@ const STATE_TTL = 600; // seconds
 const MAX_PENDING = 4;
 const SESSION_DAYS = 14;
 
-if (!SESSION_SECRET && env.NODE_ENV === "production")
-  throw new Error("SESSION_SECRET is required in production");
-// Dev only: a per-process secret, so sessions reset on restart.
-const secret = SESSION_SECRET || randomBytes(32).toString("hex");
 
 // ---------- Signed cookies ----------
 const b64 = (buf) => Buffer.from(buf).toString("base64url");
@@ -242,6 +190,8 @@ function login(req) {
     return page("Sign-in isn't set up yet", "Hack Club Auth credentials are missing on this server (HCA_CLIENT_ID and HCA_CLIENT_SECRET).", 503);
   const reqUrl = new URL(req.url);
   const next = safePath(reqUrl.searchParams.get("next"));
+  // consent=ship also asks for address and birthday (see SHIP_SCOPES).
+  const ship = reqUrl.searchParams.get("consent") === "ship";
 
   // The state cookie must live on the host Hack Club Auth sends people back to
   // (PUBLIC_URL). If the browser came in on another name for this server
@@ -251,6 +201,7 @@ function login(req) {
     const there = new URL("/auth/login", PUBLIC_ORIGIN);
     there.searchParams.set("next", next);
     there.searchParams.set("hop", "1");
+    if (ship) there.searchParams.set("consent", "ship");
     return redirect(there.href, { "Cache-Control": "no-store" });
   }
 
@@ -260,14 +211,14 @@ function login(req) {
     response_type: "code",
     client_id: CLIENT_ID,
     redirect_uri: `${PUBLIC_URL}/auth/callback`,
-    scope: SCOPES,
+    scope: ship ? `${SCOPES} ${SHIP_SCOPES}` : SCOPES,
     state,
   });
   const headers = new Headers({ Location: url.href, "Cache-Control": "no-store" });
   // Keep at most MAX_PENDING sign-ins in flight: drop the oldest.
   for (const old of pendingStates(req).slice(MAX_PENDING - 1)) headers.append("Set-Cookie", clearCookie(old.name));
   const exp = Date.now() + STATE_TTL * 1000;
-  headers.append("Set-Cookie", cookie(STATE_PREFIX + state.slice(0, 16), seal({ state, next, exp }), STATE_TTL, "/auth"));
+  headers.append("Set-Cookie", cookie(STATE_PREFIX + state.slice(0, 16), seal({ state, next, exp, ship }), STATE_TTL, "/auth"));
   return new Response(null, { status: 302, headers });
 }
 
@@ -330,6 +281,7 @@ async function callback(req) {
     return page("Sign-in failed", "Couldn't read your Hack Club profile. Try again in a moment.", 502, again, cleanup);
   }
   const info = await infoRes.json();
+  if (!info.sub) return page("Sign-in failed", "Hack Club Auth didn't say who you are. Try again in a moment.", 502, again, cleanup);
   const user = {
     sub: info.sub,
     name: info.name || info.nickname || [info.given_name, info.family_name].filter(Boolean).join(" ") || "Hack Clubber",
@@ -340,6 +292,35 @@ async function callback(req) {
     yswsEligible: info.ysws_eligible ?? null,
     exp: Date.now() + SESSION_DAYS * 864e5,
   };
+  await sql`INSERT INTO users (sub, name, nickname, email, slack_id, verification, ysws_eligible)
+    VALUES (${user.sub}, ${user.name}, ${user.nickname}, ${user.email}, ${user.slackId}, ${user.verification}, ${user.yswsEligible})
+    ON CONFLICT (sub) DO UPDATE SET name = excluded.name, nickname = excluded.nickname, email = excluded.email,
+      slack_id = excluded.slack_id, verification = excluded.verification, ysws_eligible = excluded.ysws_eligible, updated_at = now()`;
+  // The ship consent: keep what the Unified YSWS submission needs, sealed.
+  if (match.ship) {
+    const [line1, ...rest] = String(info.address?.street_address || "").split("\n");
+    const identity = {
+      givenName: info.given_name || null,
+      familyName: info.family_name || null,
+      name: user.name,
+      email: user.email,
+      slackId: user.slackId,
+      birthdate: info.birthdate || null,
+      address: info.address
+        ? {
+            line1: line1 || null,
+            line2: rest.join(", ") || null,
+            city: info.address.locality || null,
+            region: info.address.region || null,
+            postalCode: info.address.postal_code || null,
+            country: info.address.country || null,
+          }
+        : null,
+      verification: user.verification,
+      yswsEligible: user.yswsEligible,
+    };
+    await sql`UPDATE users SET identity = ${lockIdentity(identity)}, identity_at = now() WHERE sub = ${user.sub}`;
+  }
   const headers = new Headers({ Location: next });
   headers.append("Set-Cookie", cleanup["Set-Cookie"]);
   headers.append("Set-Cookie", cookie(SESSION, seal(user), SESSION_DAYS * 86400));
@@ -349,8 +330,8 @@ async function callback(req) {
 // ---------- Reships ----------
 const httpUrl = (v) => {
   try {
-    const u = new URL(v);
-    return (u.protocol === "https:" || u.protocol === "http:") && v.length <= 500 ? u.href : null;
+    const u = new URL(String(v).trim());
+    return (u.protocol === "https:" || u.protocol === "http:") && u.href.length <= 500 ? u.href : null;
   } catch {
     return null;
   }
@@ -360,6 +341,24 @@ const wantedProjects = (body) =>
   Array.isArray(body?.hackatimeProjects)
     ? [...new Set(body.hackatimeProjects.filter((n) => typeof n === "string" && n && n.length <= 200))].slice(0, 50)
     : [];
+// Cookies are SameSite=Lax; also refuse cross-origin writes outright.
+const crossOrigin = (req) => {
+  const origin = req.headers.get("origin");
+  return origin && origin !== PUBLIC_ORIGIN.origin;
+};
+async function body(req) {
+  try {
+    return await req.json();
+  } catch {
+    return null;
+  }
+}
+async function reshipsOf(sub) {
+  const [rows, state] = await Promise.all([sql`SELECT * FROM reships WHERE user_sub = ${sub} ORDER BY created_at DESC`, slotState()]);
+  return rows.map((r) => toReship(r, state));
+}
+const one = async (id) => toReship(await getReship(id), await slotState());
+
 // The hours typed are an estimate; what Hackatime tracked on the chosen
 // projects is recorded next to it for review. Looked up here, never trusted
 // from the browser.
@@ -371,66 +370,68 @@ async function pickTracked(user, wanted) {
   return { names: picked.map((p) => p.name), seconds: picked.reduce((t, p) => t + p.seconds, 0) };
 }
 async function linkHackatime(req, user, id) {
-  const origin = req.headers.get("origin");
-  if (origin && origin !== PUBLIC_ORIGIN.origin) return json({ error: "Bad origin" }, 403);
-  const row = await getReship(id, user.sub);
-  if (!row) return json({ error: "No such reship." }, 404);
-  let body;
-  try {
-    body = await req.json();
-  } catch {
-    return json({ error: "Expected JSON." }, 400);
-  }
-  const wanted = wantedProjects(body);
+  if (crossOrigin(req)) return json({ error: "Bad origin" }, 403);
+  const r = await ownReship(id, user.sub);
+  if (!r) return json({ error: "No such reship." }, 404);
+  if (!["draft", "queued", "changes"].includes(r.status))
+    return json({ error: "Hackatime can’t be changed while this reship is in review." }, 409);
+  const b = await body(req);
+  if (!b) return json({ error: "Expected JSON." }, 400);
+  const wanted = wantedProjects(b);
   if (!wanted.length) return json({ error: "Pick at least one Hackatime project.", fields: ["hackatime"] }, 422);
   const picked = await pickTracked(user, wanted);
   if (picked.error) return json({ error: picked.error, fields: ["hackatime"] }, picked.status);
-  await sql`UPDATE reships SET hackatime_projects = ${JSON.stringify(picked.names)}, tracked_seconds = ${picked.seconds}
-    WHERE id = ${id} AND user_sub = ${user.sub}`;
-  return json({ reship: toReship(await getReship(id, user.sub)) });
+  await sql`UPDATE reships SET hackatime_projects = ${picked.names}, tracked_seconds = ${picked.seconds},
+    airtable_dirty = true, updated_at = now() WHERE id = ${id} AND user_sub = ${user.sub}`;
+  return json({ reship: await one(id) });
 }
-// Cancel: the reship is withdrawn and its row deleted. Fulfilled ones stay
-// on record, since the reward already went out.
+
+// Cancel. Drafts and the line just go. A reship in review is withdrawn from
+// Ari and taken off Airtable first. Approved and fulfilled ones stay on
+// record, since the review is done and the reward is owed or sent.
 async function deleteReship(req, user, id) {
-  const origin = req.headers.get("origin");
-  if (origin && origin !== PUBLIC_ORIGIN.origin) return json({ error: "Bad origin" }, 403);
-  const row = await getReship(id, user.sub);
-  if (!row) return json({ error: "No such reship." }, 404);
-  if (row.status === "fulfilled") return json({ error: "Fulfilled reships can’t be cancelled." }, 409);
-  await sql`DELETE FROM reships WHERE id = ${id} AND user_sub = ${user.sub}`;
+  if (crossOrigin(req)) return json({ error: "Bad origin" }, 403);
+  const r = await ownReship(id, user.sub);
+  if (!r) return json({ error: "No such reship." }, 404);
+  if (r.status === "approved" || r.status === "fulfilled")
+    return json({ error: r.status === "approved" ? "Approved reships can’t be cancelled: your reward is on its way." : "Fulfilled reships can’t be cancelled." }, 409);
+  await sql.begin(async (tx) => {
+    if (r.ari_state) await tx`INSERT INTO outbox (kind, payload) VALUES ('ari_withdraw', ${{ externalId: r.id }})`;
+    if (r.airtable_id) await tx`INSERT INTO outbox (kind, payload) VALUES ('airtable_delete', ${{ recordId: r.airtable_id }})`;
+    await tx`DELETE FROM reships WHERE id = ${id} AND user_sub = ${user.sub}`;
+  });
+  if (HOLDS_SLOT.includes(r.status)) await fillSlots();
   return json({ deleted: id });
 }
+
+// Onboarding saves a draft: nothing is sent anywhere until it ships.
 async function createReship(req, user) {
-  // Cookies are SameSite=Lax; also refuse cross-origin writes outright.
-  const origin = req.headers.get("origin");
-  if (origin && origin !== new URL(PUBLIC_URL).origin) return json({ error: "Bad origin" }, 403);
-  let body;
-  try {
-    body = await req.json();
-  } catch {
-    return json({ error: "Expected JSON." }, 400);
-  }
-  const hours = Number(body.hours);
+  if (crossOrigin(req)) return json({ error: "Bad origin" }, 403);
+  const b = await body(req);
+  if (!b) return json({ error: "Expected JSON." }, 400);
+  const hours = Number(b.hours);
   const fields = {
-    program: text(body.program, 80),
-    project: text(body.project, 120),
-    projectUrl: httpUrl(body.projectUrl),
-    wish: text(body.wish, 200),
+    program: text(b.program, 80),
+    project: text(b.project, 120),
+    projectUrl: httpUrl(b.projectUrl),
+    wish: text(b.wish, 200),
   };
   const missing = Object.entries(fields).filter(([, v]) => !v).map(([k]) => k);
   if (!(hours >= 0.25 && hours <= 1000 && Number.isInteger(hours * 4))) missing.push("hours");
-  const wishUrl = body.wishUrl ? httpUrl(body.wishUrl) : null;
-  if (body.wishUrl && !wishUrl) missing.push("wishUrl");
+  const wishUrl = b.wishUrl ? httpUrl(b.wishUrl) : null;
+  if (b.wishUrl && !wishUrl) missing.push("wishUrl");
   if (missing.length) return json({ error: "Some fields need another look.", fields: missing }, 422);
   // Hackatime can be linked now or later (POST /api/reships/:id/hackatime).
   let picked = null;
-  if (wantedProjects(body).length) {
-    picked = await pickTracked(user, wantedProjects(body));
+  if (wantedProjects(b).length) {
+    picked = await pickTracked(user, wantedProjects(b));
     if (picked.error) return json({ error: picked.error, fields: ["hackatime"] }, picked.status);
   }
-  const now = Date.now();
-  const row = {
-    id: reshipId(),
+  const [{ n }] = await sql`SELECT count(*)::int AS n FROM reships WHERE user_sub = ${user.sub} AND status = 'draft'`;
+  if (n >= 10) return json({ error: "You have 10 unshipped reships already. Ship or cancel one first." }, 429);
+  const id = reshipId();
+  await sql`INSERT INTO reships ${sql({
+    id,
     user_sub: user.sub,
     program: fields.program,
     project: fields.project,
@@ -438,13 +439,169 @@ async function createReship(req, user) {
     hours,
     wish: fields.wish,
     wish_url: wishUrl,
-    submitted_at: now,
-    due_at: now + GUARANTEE_DAYS * 864e5,
-    hackatime_projects: picked ? JSON.stringify(picked.names) : null,
+    hackatime_projects: picked ? picked.names : [],
     tracked_seconds: picked ? picked.seconds : null,
+  })}`;
+  return json({ reship: await one(id) }, 201);
+}
+
+// ---------- Identity (ship-time consent) ----------
+// What the Unified YSWS submission needs from Hack Club Auth, and what's
+// missing. The person sees their own details to confirm them.
+async function identityOf(sub) {
+  const [u] = await sql`SELECT identity, identity_at FROM users WHERE sub = ${sub}`;
+  const who = u && unlockIdentity(u.identity);
+  if (!who) return { identity: null, fresh: false, missing: [] };
+  const a = who.address || {};
+  const missing = [
+    !who.email && "email",
+    !(who.givenName && who.familyName) && "name",
+    !who.slackId && "slack",
+    !who.birthdate && "birthday",
+    !(a.line1 && a.city && a.country && a.postalCode) && "address",
+  ].filter(Boolean);
+  // Unified needs a real first and last name. Preferred names are fine; a
+  // last name that is only an initial gets flagged there, so stop it here.
+  const nameIssue = !missing.includes("name") ? nameProblem(who.givenName, who.familyName) : null;
+  const blocked =
+    who.yswsEligible === false || who.verification === "ineligible"
+      ? "ineligible"
+      : who.verification !== "verified"
+        ? "unverified"
+        : null;
+  return { identity: who, fresh: Date.now() - new Date(u.identity_at).getTime() < IDENTITY_TTL, missing, blocked, nameIssue };
+}
+const NAME = /^[\p{L}\p{M}][\p{L}\p{M}'’ .-]*$/u;
+function nameProblem(given, family) {
+  const g = given.trim();
+  const f = family.trim();
+  if (!NAME.test(g) || !NAME.test(f) || g.length > 60 || f.length > 60) return "invalid";
+  // "M", "M.", "M J" and the like.
+  if (f.replace(/[\s.]/g, "").length < 2) return "initial";
+  return null;
+}
+
+// ---------- Screenshots ----------
+// Stored in Postgres and served from /media/<id> under an unguessable id, so
+// Ari and Airtable can fetch them. Images only: PNG, JPEG or WebP, no GIF.
+const MAX_SHOT = 5 * 1024 * 1024;
+function sniff(buf) {
+  if (buf.length > 8 && buf[0] === 0x89 && buf.toString("latin1", 1, 4) === "PNG") return "image/png";
+  if (buf.length > 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
+  if (buf.length > 12 && buf.toString("latin1", 0, 4) === "RIFF" && buf.toString("latin1", 8, 12) === "WEBP") return "image/webp";
+  return null;
+}
+async function uploadScreenshot(req, user) {
+  if (crossOrigin(req)) return json({ error: "Bad origin" }, 403);
+  if (Number(req.headers.get("content-length") || 0) > MAX_SHOT) return json({ error: "That image is over 5 MB." }, 413);
+  const buf = Buffer.from(await req.arrayBuffer());
+  if (buf.length > MAX_SHOT) return json({ error: "That image is over 5 MB." }, 413);
+  const mime = sniff(buf);
+  if (!mime) return json({ error: "Use a PNG, JPEG or WebP screenshot (not a GIF or video)." }, 415);
+  const [{ n }] = await sql`SELECT count(*)::int AS n FROM screenshots WHERE user_sub = ${user.sub} AND created_at > now() - interval '1 day'`;
+  if (n >= 30) return json({ error: "That’s a lot of screenshots today. Try again tomorrow." }, 429);
+  const id = randomBytes(18).toString("base64url");
+  await sql`INSERT INTO screenshots (id, user_sub, mime, bytes) VALUES (${id}, ${user.sub}, ${mime}, ${buf})`;
+  return json({ id, url: `/media/${id}` }, 201);
+}
+async function media(id) {
+  const [row] = /^[\w-]{24}$/.test(id) ? await sql`SELECT mime, bytes FROM screenshots WHERE id = ${id}` : [];
+  if (!row) return new Response("Not found", { status: 404 });
+  return new Response(row.bytes, {
+    headers: { "Content-Type": row.mime, "Cache-Control": "public, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff" },
+  });
+}
+
+// ---------- Shipping ----------
+// Ships a draft (or a reship Ari sent back for changes). Needs a fresh ship
+// consent, linked Hackatime projects, and the Unified YSWS fields. A ship takes
+// a free slot, or joins the line.
+async function shipReship(req, user, id) {
+  if (crossOrigin(req)) return json({ error: "Bad origin" }, 403);
+  const r = await ownReship(id, user.sub);
+  if (!r) return json({ error: "No such reship." }, 404);
+  if (r.status !== "draft" && r.status !== "changes") return json({ error: "This reship has already shipped." }, 409);
+  const b = await body(req);
+  if (!b) return json({ error: "Expected JSON." }, 400);
+
+  const who = await identityOf(user.sub);
+  if (!who.identity || !who.fresh) return json({ error: "Confirm your details with Hack Club first.", code: "consent" }, 409);
+  if (who.blocked)
+    return json(
+      {
+        error:
+          who.blocked === "ineligible"
+            ? "Hack Club Auth says your account isn’t eligible for YSWS programs."
+            : "Finish verifying your identity on Hack Club Auth first.",
+        code: who.blocked,
+      },
+      409,
+    );
+  if (who.missing.length) return json({ error: "Some details are missing from your Hack Club account.", code: "missing", missing: who.missing }, 409);
+  if (who.nameIssue)
+    return json(
+      {
+        error:
+          who.nameIssue === "initial"
+            ? "Your last name on Hack Club Auth is only an initial. The YSWS database needs your full last name."
+            : "Your name on Hack Club Auth doesn’t look like a real name. The YSWS database needs your real first and last name.",
+        code: "name",
+        nameIssue: who.nameIssue,
+      },
+      409,
+    );
+
+  const fields = {
+    codeUrl: httpUrl(b.codeUrl),
+    playableUrl: httpUrl(b.playableUrl),
+    description: text(b.description, 2000),
+    screenshot: typeof b.screenshot === "string" && /^[\w-]{24}$/.test(b.screenshot) ? b.screenshot : null,
   };
-  await sql`INSERT INTO reships ${sql(row)}`;
-  return json({ reship: toReship(await getReship(row.id, user.sub)) }, 201);
+  const missing = Object.entries(fields).filter(([, v]) => !v).map(([k]) => k);
+  if (fields.screenshot) {
+    const [shot] = await sql`SELECT 1 FROM screenshots WHERE id = ${fields.screenshot} AND user_sub = ${user.sub}`;
+    if (!shot) missing.push("screenshot");
+  }
+  if (missing.length) return json({ error: "Some fields need another look.", fields: missing }, 422);
+  if (!r.hackatime_projects?.length) return json({ error: "Link your Hackatime projects first.", code: "hackatime" }, 409);
+  // Tracked time as of shipping.
+  const picked = await pickTracked(user, r.hackatime_projects);
+  if (picked.error) return json({ error: picked.error, code: "hackatime" }, picked.status);
+  // The same Hackatime project on two shipped reships would count its hours twice.
+  const others = await sql`SELECT id, project, hackatime_projects FROM reships
+    WHERE user_sub = ${user.sub} AND id <> ${id} AND status NOT IN ('draft', 'rejected')`;
+  const taken = new Map(others.flatMap((o) => (o.hackatime_projects || []).map((n) => [n, o])));
+  const clash = picked.names.filter((n) => taken.has(n));
+  if (clash.length) {
+    const o = taken.get(clash[0]);
+    return json(
+      {
+        error: `${clash.join(", ")} already counts toward “${o.project}” (${o.id}). Each Hackatime project can only count once.`,
+        code: "hackatime-taken",
+        fields: ["hackatime"],
+      },
+      409,
+    );
+  }
+
+  const sealed = lockIdentity(who.identity);
+  const resend = r.status === "changes";
+  // From changes it keeps its slot and goes back to Ari as a new version with
+  // a fresh 7 days; a draft joins the line and takes a slot if one is free.
+  await sql`UPDATE reships SET code_url = ${fields.codeUrl}, playable_url = ${fields.playableUrl},
+    description = ${fields.description}, screenshot = ${fields.screenshot}, identity = ${sealed},
+    hackatime_projects = ${picked.names}, tracked_seconds = ${picked.seconds}, airtable_dirty = true, updated_at = now(),
+    status = ${resend ? "review" : "queued"},
+    queued_at = CASE WHEN ${resend} THEN queued_at ELSE now() END,
+    shipped_at = CASE WHEN ${resend} THEN now() ELSE shipped_at END,
+    due_at = CASE WHEN ${resend} THEN now() + interval '7 days' ELSE due_at END,
+    ari_state = CASE WHEN ${resend} THEN 'pending' ELSE ari_state END,
+    ari_phase = CASE WHEN ${resend} THEN 'processing' ELSE ari_phase END,
+    ari_error = NULL, ari_next_at = NULL, approved_hours = NULL
+    WHERE id = ${id} AND status = ${r.status}`;
+  if (!resend) await fillSlots();
+  tick(); // send it now rather than at the next tick
+  return json({ reship: await one(id) });
 }
 
 // ---------- Hackatime ----------
@@ -453,29 +610,6 @@ async function createReship(req, user) {
 // Never calls /api/v1/authenticated/api_keys: that hands out a key that can
 // write heartbeats.
 const HT_PREFIX = "reship_ht_";
-const tokenKey = createHmac("sha256", secret).update("reship hackatime token v1").digest();
-function lockToken(token) {
-  const iv = randomBytes(12);
-  const c = createCipheriv("aes-256-gcm", tokenKey, iv);
-  const body = Buffer.concat([c.update(token, "utf8"), c.final()]);
-  return [iv, c.getAuthTag(), body].map(b64).join(".");
-}
-function unlockToken(sealed) {
-  try {
-    const [iv, tag, body] = sealed.split(".").map((p) => Buffer.from(p, "base64url"));
-    const d = createDecipheriv("aes-256-gcm", tokenKey, iv);
-    d.setAuthTag(tag);
-    return Buffer.concat([d.update(body), d.final()]).toString("utf8");
-  } catch {
-    return null; // SESSION_SECRET changed: treat as not connected
-  }
-}
-const getConnection = async (sub) => (await sql`SELECT * FROM hackatime WHERE user_sub = ${sub}`)[0];
-const putConnection = (c) => sql`INSERT INTO hackatime ${sql(c)}
-  ON CONFLICT (user_sub) DO UPDATE SET token = EXCLUDED.token, hackatime_id = EXCLUDED.hackatime_id,
-    slack_id = EXCLUDED.slack_id, trust_level = EXCLUDED.trust_level, connected_at = EXCLUDED.connected_at`;
-const dropConnection = (sub) => sql`DELETE FROM hackatime WHERE user_sub = ${sub}`;
-
 function htPending(req) {
   return Object.entries(cookies(req))
     .filter(([name]) => name.startsWith(HT_PREFIX))
@@ -581,14 +715,15 @@ async function hackatimeCallback(req) {
   const trust = me.data.trust_factor?.trust_level || null;
   if (trust === "red")
     return fail("Hackatime can't be used", "Hackatime has flagged this account, so Reship can't use its hours. Ask in #hackatime-help on Slack.", 403);
-  await putConnection({
+  const conn = {
     user_sub: user.sub,
     token: lockToken(token),
     hackatime_id: me.data.id == null ? null : String(me.data.id),
     slack_id: me.data.slack_id || null,
     trust_level: trust,
-    connected_at: Date.now(),
-  });
+  };
+  await sql`INSERT INTO hackatime ${sql(conn)} ON CONFLICT (user_sub) DO UPDATE SET token = excluded.token,
+    hackatime_id = excluded.hackatime_id, slack_id = excluded.slack_id, trust_level = excluded.trust_level, connected_at = now()`;
   const headers = new Headers({ Location: next, "Cache-Control": "no-store" });
   if (cleanup["Set-Cookie"]) headers.append("Set-Cookie", cleanup["Set-Cookie"]);
   return new Response(null, { status: 302, headers });
@@ -610,13 +745,13 @@ async function hackatime(token, path) {
 // The user's Hackatime projects, all time: { projects } or { error, status }.
 async function hackatimeProjects(user) {
   if (!hackatimeReady()) return { error: "Hackatime isn't set up on this server yet.", status: 503, code: "unconfigured" };
-  const row = await getConnection(user.sub);
+  const [row] = await sql`SELECT * FROM hackatime WHERE user_sub = ${user.sub}`;
   const token = row && unlockToken(row.token);
   if (!token) return { error: "Connect Hackatime first.", status: 409, code: "disconnected" };
   const res = await hackatime(token, "/api/v1/authenticated/projects?include_archived=true");
   if (res.status === 401 || res.status === 403) {
     // Revoked, or the account can no longer share data: connect again.
-    await dropConnection(user.sub);
+    await sql`DELETE FROM hackatime WHERE user_sub = ${user.sub}`;
     return { error: "Hackatime stopped sharing your data. Connect it again.", status: 409, code: "disconnected" };
   }
   if (!res.ok || !Array.isArray(res.data?.projects))
@@ -781,6 +916,81 @@ async function programs() {
   return served.out;
 }
 
+// ---------- Admin ----------
+const isAdmin = (user) => !!user && (ADMINS.has(user.sub) || (user.slackId && ADMINS.has(user.slackId)));
+const airtableLink = (recordId) =>
+  recordId && env.RESHIP_AIRTABLE_BASE ? `https://airtable.com/${env.RESHIP_AIRTABLE_BASE}/${encodeURIComponent(env.RESHIP_AIRTABLE_TABLE || "YSWS Project Submission")}/${recordId}` : null;
+
+async function adminState() {
+  const [rows, state] = await Promise.all([
+    sql`SELECT r.*, u.name AS maker, u.slack_id FROM reships r LEFT JOIN users u ON u.sub = r.user_sub
+      WHERE r.status <> 'draft' ORDER BY CASE r.status WHEN 'queued' THEN 1 WHEN 'review' THEN 0 WHEN 'changes' THEN 2
+      WHEN 'approved' THEN 0 ELSE 3 END, r.due_at NULLS LAST, r.queued_at`,
+    slotState(),
+  ]);
+  const [{ drafts }] = await sql`SELECT count(*)::int AS drafts FROM reships WHERE status = 'draft'`;
+  const [{ outbox }] = await sql`SELECT count(*)::int AS outbox FROM outbox`;
+  return {
+    slots: state.slots,
+    taken: state.taken,
+    queued: state.queued,
+    drafts,
+    outbox,
+    services: { ari: ariReady(), ariWebhooks: ariWebhookReady(), airtable: airtableReady() },
+    statusLabels: STATUS_LABELS,
+    reships: rows.map((r) => ({
+      ...toReship(r, state),
+      maker: r.maker,
+      slackId: r.slack_id,
+      ariId: r.ari_id,
+      ariState: r.ari_state,
+      ariError: r.ari_error,
+      airtable: airtableLink(r.airtable_id),
+      airtableError: r.airtable_error,
+      airtableSyncedAt: r.airtable_synced_at ? new Date(r.airtable_synced_at).getTime() : null,
+      airtablePending: r.airtable_dirty,
+      unifiedRequestedAt: r.unified_requested_at ? new Date(r.unified_requested_at).getTime() : null,
+      review: r.review,
+    })),
+  };
+}
+
+async function admin(req, user, path) {
+  if (!isAdmin(user)) return json({ error: "Not an admin." }, 403);
+  if (req.method !== "GET" && crossOrigin(req)) return json({ error: "Bad origin" }, 403);
+  if (path === "" && req.method === "GET") return json(await adminState());
+  if (path === "/settings" && req.method === "PUT") {
+    const b = await body(req);
+    const slots = Number(b?.slots);
+    if (!Number.isInteger(slots) || slots < 0 || slots > 500) return json({ error: "Slots must be a whole number from 0 to 500." }, 422);
+    await setSetting("slots", slots);
+    await fillSlots();
+    tick();
+    return json(await adminState());
+  }
+  const m = path.match(/^\/reships\/(RS-[A-Z0-9]{6})\/(fulfill|unified|resync)$/);
+  if (m && req.method === "POST") {
+    const [, id, action] = m;
+    const r = await getReship(id);
+    if (!r) return json({ error: "No such reship." }, 404);
+    if (action === "fulfill") {
+      if (r.status !== "approved") return json({ error: "Only approved reships can be marked fulfilled." }, 409);
+      await sql`UPDATE reships SET status = 'fulfilled', fulfilled_at = now(), airtable_dirty = true, updated_at = now() WHERE id = ${id}`;
+      await fillSlots();
+    } else if (action === "unified") {
+      // Ticks "Automation - Submit to Unified YSWS" on the next sync.
+      if (r.status !== "approved" && r.status !== "fulfilled") return json({ error: "Only approved reships go to Unified." }, 409);
+      if (r.approved_hours == null) return json({ error: "Ari sent no approved hours for this one." }, 409);
+      await sql`UPDATE reships SET unified_requested_at = coalesce(unified_requested_at, now()), airtable_dirty = true, updated_at = now() WHERE id = ${id}`;
+    } else {
+      await sql`UPDATE reships SET airtable_dirty = true, ari_next_at = NULL, updated_at = now() WHERE id = ${id}`;
+    }
+    tick();
+    return json(await adminState());
+  }
+  return json({ error: "Not found" }, 404);
+}
+
 // ---------- Rate limits ----------
 // Fixed windows kept in memory (one replica). Generous: they only stop
 // scripts and runaway loops, never someone using the site. Static files are
@@ -830,9 +1040,19 @@ function rateLimit(req, srv, pathname) {
   );
 }
 
+// ---------- Routes ----------
+const signedIn = (req, fn) => {
+  const user = sessionOf(req);
+  return user ? fn(user) : json({ error: "Sign in first." }, 401);
+};
+
+if (airtableReady()) ensureFields().catch((err) => console.error("airtable setup:", err.message));
+startWorker();
+
 const server = Bun.serve({
   port: PORT,
   hostname: env.HOST || "0.0.0.0",
+  maxRequestBodySize: 6 * 1024 * 1024,
   async fetch(req, srv) {
     const { pathname } = new URL(req.url);
     if (pathname === "/healthz") return new Response("ok");
@@ -847,50 +1067,63 @@ const server = Bun.serve({
       // Signed out is a normal state for the landing page, not an error.
       if (!user) return json({ user: null });
       const { exp, ...profile } = user;
-      return json({ user: profile });
+      return json({ user: { ...profile, admin: isAdmin(user) } });
     }
     if (pathname === "/auth/hackatime") return hackatimeConnect(req);
     if (pathname === "/auth/hackatime/callback") return hackatimeCallback(req);
-    if (pathname === "/api/hackatime") {
-      const user = sessionOf(req);
-      if (!user) return json({ error: "Sign in first." }, 401);
-      if (req.method === "DELETE") {
-        const origin = req.headers.get("origin");
-        if (origin && origin !== PUBLIC_ORIGIN.origin) return json({ error: "Bad origin" }, 403);
-        await dropConnection(user.sub);
-        return json({ connected: false });
-      }
-      const r = await hackatimeProjects(user);
-      if (r.code === "unconfigured") return json({ configured: false, connected: false });
-      if (r.code === "disconnected") return json({ configured: true, connected: false, reason: r.error });
-      if (r.error) return json({ configured: true, connected: true, error: r.error }, r.status);
-      return json({ configured: true, connected: true, projects: r.projects });
-    }
+    if (pathname === "/api/hackatime")
+      return signedIn(req, async (user) => {
+        if (req.method === "DELETE") {
+          if (crossOrigin(req)) return json({ error: "Bad origin" }, 403);
+          await sql`DELETE FROM hackatime WHERE user_sub = ${user.sub}`;
+          return json({ connected: false });
+        }
+        const r = await hackatimeProjects(user);
+        if (r.code === "unconfigured") return json({ configured: false, connected: false });
+        if (r.code === "disconnected") return json({ configured: true, connected: false, reason: r.error });
+        if (r.error) return json({ configured: true, connected: true, error: r.error }, r.status);
+        return json({ configured: true, connected: true, projects: r.projects });
+      });
     if (pathname === "/api/programs") {
       const list = await programs();
       if (!list) return json({ error: "The program list isn't available right now." }, 503);
       return Response.json({ programs: list }, { headers: { "Cache-Control": "public, max-age=300, stale-while-revalidate=86400" } });
     }
-    const oneMatch = pathname.match(/^\/api\/reships\/(RS-[A-Z0-9]{6})$/);
-    if (oneMatch) {
-      const user = sessionOf(req);
-      if (!user) return json({ error: "Sign in first." }, 401);
-      if (req.method !== "DELETE") return json({ error: "Method not allowed" }, 405);
-      return deleteReship(req, user, oneMatch[1]);
+    if (pathname === "/api/slots") {
+      const s = await slotState();
+      return json({ slots: s.slots, taken: s.taken, free: s.free, queued: s.queued });
     }
-    const linkMatch = pathname.match(/^\/api\/reships\/(RS-[A-Z0-9]{6})\/hackatime$/);
-    if (linkMatch) {
+    if (pathname === "/api/identity")
+      return signedIn(req, async (user) => {
+        const r = await identityOf(user.sub);
+        return json({ ...r, identity: r.identity && { ...r.identity, slackId: undefined } });
+      });
+    if (pathname === "/api/screenshots")
+      return signedIn(req, (user) => (req.method === "POST" ? uploadScreenshot(req, user) : json({ error: "Method not allowed" }, 405)));
+    if (pathname.startsWith("/media/")) return media(pathname.slice(7).replace(/\.\w+$/, ""));
+    if (pathname === "/api/ari/webhook" && req.method === "POST") return handleWebhook(req);
+    const action = pathname.match(/^\/api\/reships\/(RS-[A-Z0-9]{6})(?:\/(hackatime|ship))?$/);
+    if (action)
+      return signedIn(req, (user) => {
+        const [, id, what] = action;
+        if (!what) return req.method === "DELETE" ? deleteReship(req, user, id) : json({ error: "Method not allowed" }, 405);
+        if (req.method !== "POST") return json({ error: "Method not allowed" }, 405);
+        return what === "ship" ? shipReship(req, user, id) : linkHackatime(req, user, id);
+      });
+    if (pathname === "/api/reships")
+      return signedIn(req, async (user) => {
+        if (req.method === "GET") return json({ reships: await reshipsOf(user.sub) });
+        if (req.method === "POST") return createReship(req, user);
+        return json({ error: "Method not allowed" }, 405);
+      });
+    if (pathname === "/api/admin" || pathname.startsWith("/api/admin/"))
+      return signedIn(req, (user) => admin(req, user, pathname.slice(10)));
+    if (pathname === "/admin.html") return Response.redirect(new URL("/admin", req.url), 302);
+    if (pathname === "/admin" || pathname === "/admin/") {
       const user = sessionOf(req);
-      if (!user) return json({ error: "Sign in first." }, 401);
-      if (req.method !== "POST") return json({ error: "Method not allowed" }, 405);
-      return linkHackatime(req, user, linkMatch[1]);
-    }
-    if (pathname === "/api/reships") {
-      const user = sessionOf(req);
-      if (!user) return json({ error: "Sign in first." }, 401);
-      if (req.method === "GET") return json({ reships: (await listReships(user.sub)).map(toReship) });
-      if (req.method === "POST") return createReship(req, user);
-      return json({ error: "Method not allowed" }, 405);
+      if (!user) return redirect(retryLink("/admin"));
+      if (!isAdmin(user)) return page("Not for you", "This page is for Reship's reviewers. Your Slack ID isn't on the list.", 403);
+      return serveFile("/admin.html");
     }
     if (pathname === "/dashboard" || pathname === "/dashboard/") {
       if (!sessionOf(req)) return redirect("/auth/login");
@@ -901,4 +1134,4 @@ const server = Bun.serve({
     return serveFile(pathname);
   },
 });
-console.log(`reship server on ${server.url} (public ${PUBLIC_URL})`);
+console.log(`reship server on ${server.url} (public ${PUBLIC_URL}; ari ${ariReady() ? "on" : "off"}, airtable ${airtableReady() ? "on" : "off"})`);
