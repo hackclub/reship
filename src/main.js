@@ -105,6 +105,7 @@ function placeDesk() {
   });
 }
 const deskView = createDesk(desk, { getUser: () => user, onLayout: placeDesk, onEscape: () => close() });
+signedIn.then((ok) => ok && deskView.prefetch());
 
 // ---------- Inside the box: the work lamp follows the pointer ----------
 // The scene moves a real spotlight; the dithered pool on the desk tracks it.

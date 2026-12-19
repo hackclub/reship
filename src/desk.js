@@ -12,6 +12,7 @@ import { shadow } from "./dither.js";
 
 const DRAFT = "reship-label";
 const SEEN = "reship-intro-seen";
+const HAS_RESHIPS = "reship-has-reships";
 const RATE = 5;
 const DAY = 864e5;
 // Hack Club programs, from /api/programs, most weighted projects first. Fetched once per page load; undefined while loading, null if the
@@ -239,7 +240,7 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
   function view(name) {
     desk.dataset.view = name;
     onLayout?.();
-    if (name === "home") (afterLink = null), renderHome();
+    if (name === "home") (afterLink = null), store.set(HAS_RESHIPS, reships.length > 0), renderHome();
     syncReset();
   }
 
@@ -1387,15 +1388,29 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
   }
 
   // ---------- Entry ----------
+  // Reships are fetched as soon as the page knows who's signed in, so the box
+  // opens straight onto the right view. Remembered locally too: if the fetch
+  // fails, someone with reships still lands on the dashboard.
+  let prefetched = null;
+  const fetchReships = () =>
+    fetch("/api/reships", { credentials: "same-origin" })
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(String(res.status)))))
+      .then((d) => d.reships)
+      .catch(() => null);
   return {
+    prefetch() {
+      if (getUser() && !prefetched) prefetched = fetchReships();
+    },
     async open() {
       loadPrograms();
       if (getUser()) {
+        // Show nothing until we know where to go, never a flash of onboarding.
+        view("loading");
         loadHackatime(true);
-        try {
-          const res = await fetch("/api/reships", { credentials: "same-origin" });
-          if (res.ok) ({ reships } = await res.json());
-        } catch {}
+        const got = await (prefetched || fetchReships());
+        prefetched = null;
+        if (got) reships = got;
+        const hadReships = !got && store.get(HAS_RESHIPS, false);
         // Back from connecting Hackatime for a submitted reship: link it.
         if (draft.linkAfter) {
           const r = reships.find((x) => x.id === draft.linkAfter);
@@ -1428,7 +1443,7 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
           show("label");
           return submit();
         }
-        if (reships.length) return view("home");
+        if (reships.length || hadReships) return view("home");
       }
       view("flow");
       const started = QUESTIONS.some((q) => draft[q] != null);
