@@ -706,12 +706,63 @@ async function programs() {
   return programsCache.list;
 }
 
+// ---------- Rate limits ----------
+// Fixed windows kept in memory (one replica). Generous: they only stop
+// scripts and runaway loops, never someone using the site. Static files are
+// not counted. Per-IP limits allow for a whole event behind one address.
+const MIN = 60e3;
+const HOUR = 60 * MIN;
+const buckets = new Map(); // key -> { n, reset }
+// Seconds to wait if `key` is over `max` per `windowMs`, else 0.
+function over(key, max, windowMs) {
+  const now = Date.now();
+  let b = buckets.get(key);
+  if (!b || b.reset <= now) buckets.set(key, (b = { n: 0, reset: now + windowMs }));
+  return ++b.n > max ? Math.ceil((b.reset - now) / 1000) : 0;
+}
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, b] of buckets) if (b.reset <= now) buckets.delete(k);
+}, MIN).unref();
+// Production sits behind Cloudflare, which sets CF-Connecting-IP.
+const clientIp = (req, srv) =>
+  req.headers.get("cf-connecting-ip") ||
+  (req.headers.get("x-forwarded-for") || "").split(",")[0].trim() ||
+  srv.requestIP(req)?.address ||
+  "unknown";
+// A 429 if this request is over a limit, else null.
+function rateLimit(req, srv, pathname) {
+  const isAuth = pathname.startsWith("/auth/");
+  if (!isAuth && !pathname.startsWith("/api/")) return null;
+  const ip = clientIp(req, srv);
+  let wait = isAuth ? over(`auth:${ip}`, 300, MIN) : over(`api:${ip}`, 1200, MIN);
+  const sub = !wait && !isAuth && sessionOf(req)?.sub;
+  if (sub) {
+    const write = req.method !== "GET" && req.method !== "HEAD";
+    wait = over(`user:${sub}`, 300, MIN);
+    // Each of these asks Hackatime for the project list.
+    if (!wait && pathname.endsWith("/hackatime") && req.method !== "DELETE") wait = over(`ht:${sub}`, 60, MIN);
+    if (!wait && write) wait = over(`write:${sub}`, 60, MIN);
+    if (!wait && pathname === "/api/reships" && req.method === "POST")
+      wait = over(`new:${sub}`, 30, HOUR) || over(`newday:${sub}`, 100, 24 * HOUR);
+  }
+  if (!wait) return null;
+  const headers = { "Retry-After": String(wait) };
+  if (isAuth) return page("Slow down a little", "Too many sign-in attempts from this network. Try again in a minute.", 429, undefined, headers);
+  return Response.json(
+    { error: "Too many requests. Try again in a moment." },
+    { status: 429, headers: { ...headers, "Cache-Control": "no-store" } },
+  );
+}
+
 const server = Bun.serve({
   port: PORT,
   hostname: env.HOST || "0.0.0.0",
-  async fetch(req) {
+  async fetch(req, srv) {
     const { pathname } = new URL(req.url);
     if (pathname === "/healthz") return new Response("ok");
+    const limited = rateLimit(req, srv, pathname);
+    if (limited) return limited;
     if (pathname === "/auth/login") return login(req);
     if (pathname === "/auth/callback") return callback(req);
     if (pathname === "/auth/logout" && req.method === "POST")
