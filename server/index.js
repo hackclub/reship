@@ -55,10 +55,11 @@ await sql`CREATE TABLE IF NOT EXISTS hackatime (
   trust_level TEXT,
   connected_at BIGINT NOT NULL
 )`;
+// Always scoped to the owner: a missing sub matches nothing instead of every row.
 const getReship = async (id, sub) =>
-  (sub == null
-    ? await sql`SELECT * FROM reships WHERE id = ${id}`
-    : await sql`SELECT * FROM reships WHERE id = ${id} AND user_sub = ${sub}`)[0];
+  typeof sub === "string" && sub
+    ? (await sql`SELECT * FROM reships WHERE id = ${id} AND user_sub = ${sub}`)[0]
+    : undefined;
 const listReships = (sub) => sql`SELECT * FROM reships WHERE user_sub = ${sub} ORDER BY submitted_at DESC`;
 const num = (v) => (v == null ? null : Number(v));
 const toReship = (r) => ({
@@ -380,7 +381,7 @@ async function linkHackatime(req, user, id) {
   if (picked.error) return json({ error: picked.error, fields: ["hackatime"] }, picked.status);
   await sql`UPDATE reships SET hackatime_projects = ${JSON.stringify(picked.names)}, tracked_seconds = ${picked.seconds}
     WHERE id = ${id} AND user_sub = ${user.sub}`;
-  return json({ reship: toReship(await getReship(id)) });
+  return json({ reship: toReship(await getReship(id, user.sub)) });
 }
 // Cancel: the reship is withdrawn and its row deleted. Fulfilled ones stay
 // on record, since the reward already went out.
@@ -437,7 +438,7 @@ async function createReship(req, user) {
     tracked_seconds: picked ? picked.seconds : null,
   };
   await sql`INSERT INTO reships ${sql(row)}`;
-  return json({ reship: toReship(await getReship(row.id)) }, 201);
+  return json({ reship: toReship(await getReship(row.id, user.sub)) }, 201);
 }
 
 // ---------- Hackatime ----------
