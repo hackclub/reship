@@ -9,6 +9,7 @@
 // through sign-in loses nothing.
 import { sound } from "./sound.js";
 import { shadow } from "./dither.js";
+import logoOutline from "./assets/reship-logo-outline.svg";
 
 const DRAFT = "reship-label";
 const SEEN = "reship-intro-seen";
@@ -1187,7 +1188,7 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
   function shippingLabel(d, id, user, tracked = null) {
     const link = d.projectUrl ? `<a href="${esc(d.projectUrl)}" target="_blank" rel="noopener">${esc(host(d.projectUrl))}</a>` : "";
     return `<figure class="ship-label" aria-label="Shipping label ${esc(id)}">
-        <div class="sl-head"><img class="sl-mark" src="/assets/reship-logo-outline.svg" alt="Reship" width="60" height="24" /><span>7-day review</span></div>
+        <div class="sl-head"><img class="sl-mark" src="${logoOutline}" alt="Reship" width="60" height="24" /><span>7-day review</span></div>
         <div class="sl-route">
           <div><span>From</span><b>${esc(d.program)}</b></div>
           <div><span>To</span><b>${esc(user?.name || "You")}</b></div>
