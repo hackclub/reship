@@ -2,7 +2,7 @@
 // required Hackatime step (signed out: "Sign in and connect"), Esc goes
 // back and finally closes the box. flow-check.mjs covers connecting. Also moves the mouse to steer the lamp.
 import {chromium} from '@playwright/test';
-const out='/tmp/claude-1000/rs/';
+const out='/tmp/reship-review/';
 const b=await chromium.launch({args:['--no-sandbox','--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader']});
 const errors=[];
 try {

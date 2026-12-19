@@ -10,8 +10,8 @@
 // projects step -> estimate -> wish -> label -> submitted with tracked time.
 import {createRequire} from 'node:module';
 import {createHmac} from 'node:crypto';
-const {chromium}=createRequire('/home/lioness/Projects/HackClub/reship/package.json')('@playwright/test');
-const out=process.env.OUT||'/tmp/claude-1000/rs/';
+const {chromium}=createRequire(new URL('../../package.json', import.meta.url))('@playwright/test');
+const out=process.env.OUT||'/tmp/reship-review/';
 const B=process.env.BASE||'http://127.0.0.1:8788';
 const SECRET=process.env.SESSION_SECRET||'test-secret-for-ht';
 const seal=(d)=>{const body=Buffer.from(JSON.stringify(d)).toString('base64url');return body+'.'+createHmac('sha256',SECRET).update(body).digest('base64url');};

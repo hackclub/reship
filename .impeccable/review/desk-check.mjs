@@ -2,7 +2,7 @@
 // Mints a dev session with SESSION_SECRET from the env (never printed).
 import {chromium} from '@playwright/test';
 import {createHmac} from 'node:crypto';
-const out='/tmp/claude-1000/rs/';
+const out='/tmp/reship-review/';
 const secret=process.env.SESSION_SECRET;
 const b=await chromium.launch({args:['--no-sandbox','--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader']});
 const errors=[];
