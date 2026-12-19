@@ -157,13 +157,17 @@ addEventListener("keydown", (e) => {
     open();
   }
 });
+// Settles once the box has finished opening (the full animation, not just
+// the moment the desk appears).
+let boxOpened = Promise.resolve();
+let markOpened = () => {};
 async function showDesk() {
   if (!desk.hidden) return;
   desk.hidden = false;
   placeDesk();
   requestAnimationFrame(() => parcel.classList.add("desk-open"));
   await signedIn;
-  deskView.open();
+  deskView.open({ opened: boxOpened });
 }
 function hideDesk() {
   parcel.classList.remove("desk-open");
@@ -194,6 +198,7 @@ async function playIntro() {
 // ---------- Opening and closing ----------
 function opened(push) {
   phase = "open";
+  markOpened();
   showDesk();
   // Without the 3D room there are no lights to cue the music.
   if (!scene) sound.music.start(0.4);
@@ -205,6 +210,7 @@ function open({ instant = false, push = true } = {}) {
   if (phase !== "closed") return;
   cancelAnimationFrame(timer);
   phase = "opening";
+  boxOpened = new Promise((done) => (markOpened = done));
   parcel.classList.add("opening");
   if (!scene || reduced || instant) {
     scene?.setProgress(1, true);

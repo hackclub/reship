@@ -1421,6 +1421,37 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
     });
   }
 
+  // ---------- Sign-in ----------
+  // Signed out, the box opens onto Hack Club Auth: once the opening has played
+  // through, the page goes straight there. The sign-in card only shows if that
+  // can't happen: sign-in isn't reachable, the page didn't leave within a few
+  // seconds, or someone came Back from Hack Club Auth.
+  const LOGIN = "/auth/login?next=/dashboard";
+  const signInCard = () => {
+    if (getUser() || desk.dataset.view === "flow") return;
+    view("flow");
+    show("signin");
+  };
+  async function goSignIn(opened) {
+    view("loading");
+    const [reachable] = await Promise.all([
+      fetch(LOGIN, { redirect: "manual", credentials: "same-origin" })
+        .then((res) => res.type === "opaqueredirect" || res.redirected || (res.status >= 300 && res.status < 400))
+        .catch(() => false),
+      opened,
+    ]);
+    if (desk.hidden) return; // closed again while it opened
+    if (!reachable) return signInCard();
+    // A beat for the desk to settle, then off to Hack Club Auth.
+    await new Promise((ok) => setTimeout(ok, 220));
+    if (desk.hidden) return;
+    location.assign(LOGIN);
+    setTimeout(signInCard, 5000);
+  }
+  // Back from Hack Club Auth restores this page from the cache: show the card
+  // rather than bouncing them straight back.
+  addEventListener("pageshow", (e) => e.persisted && !desk.hidden && !getUser() && signInCard());
+
   // ---------- Entry ----------
   // Reships are fetched as soon as the page knows who's signed in, so the box
   // opens straight onto the right view. Remembered locally too: if the fetch
@@ -1435,7 +1466,7 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
     prefetch() {
       if (getUser() && !prefetched) prefetched = fetchReships();
     },
-    async open() {
+    async open({ opened } = {}) {
       loadPrograms();
       if (getUser()) {
         // Show nothing until we know where to go, never a flash of onboarding.
@@ -1478,10 +1509,7 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
           return submit();
         }
         if (reships.length || hadReships) return view("home");
-      } else {
-        view("flow");
-        return show("signin");
-      }
+      } else return goSignIn(opened);
       view("flow");
       const started = QUESTIONS.some((q) => draft[q] != null);
       show(started ? firstOpen() : store.get(SEEN, false) ? "program" : "guarantee");
