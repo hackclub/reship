@@ -55,6 +55,12 @@ await sql`CREATE TABLE IF NOT EXISTS hackatime (
   trust_level TEXT,
   connected_at BIGINT NOT NULL
 )`;
+// Small cache for data fetched from elsewhere (the Airtable program list).
+await sql`CREATE TABLE IF NOT EXISTS cache (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  fetched_at BIGINT NOT NULL
+)`;
 // Always scoped to the owner: a missing sub matches nothing instead of every row.
 const getReship = async (id, sub) =>
   typeof sub === "string" && sub
@@ -653,8 +659,30 @@ const PROGRAM_FIELDS = {
   unlisted: "Unlisted",
   weighted: "Weighted–Total",
 };
-const PROGRAMS_TTL = 15 * 60e3;
-let programsCache = { at: 0, list: null, pending: null };
+
+// Airtable allows this token 1 request a second, and locks it out for 30 s
+// after a 429. Every call goes through airtableFetch, one at a time, spaced
+// out, and waits out a lockout instead of making it longer.
+const AIRTABLE_GAP = 1100; // ms between request starts
+let airtableNext = 0; // earliest time the next request may start
+let airtableQueue = Promise.resolve();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function airtableFetch(url) {
+  const run = airtableQueue.then(async () => {
+    const wait = airtableNext - Date.now();
+    if (wait > 0) await sleep(wait);
+    airtableNext = Date.now() + AIRTABLE_GAP;
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${AIRTABLE_PAT}` },
+      signal: AbortSignal.timeout(15e3),
+    });
+    if (res.status === 429)
+      airtableNext = Date.now() + Math.max(30, Number(res.headers.get("retry-after")) || 0) * 1000;
+    return res;
+  });
+  airtableQueue = run.catch(() => {});
+  return run;
+}
 
 async function fetchPrograms() {
   const records = [];
@@ -664,14 +692,14 @@ async function fetchPrograms() {
     url.searchParams.set("pageSize", "100");
     for (const f of Object.values(PROGRAM_FIELDS)) url.searchParams.append("fields[]", f);
     if (offset) url.searchParams.set("offset", offset);
-    const res = await fetch(url, { headers: { Authorization: `Bearer ${AIRTABLE_PAT}` } });
+    const res = await airtableFetch(url);
     if (!res.ok) throw new Error(`Airtable ${res.status}`);
     const data = await res.json();
     records.push(...data.records);
     offset = data.offset || "";
   } while (offset);
 
-  const today = new Date().toISOString().slice(0, 10);
+  const date = (v) => (typeof v === "string" && /^\d{4}-\d{2}-\d{2}/.test(v) ? v.slice(0, 10) : null);
   const seen = new Set();
   return records
     .map(({ fields: f }) => ({
@@ -679,9 +707,8 @@ async function fetchPrograms() {
       icon: httpUrl(f[PROGRAM_FIELDS.icon]) || null,
       url: httpUrl(f[PROGRAM_FIELDS.url]) || null,
       unlisted: !!f[PROGRAM_FIELDS.unlisted],
-      // Running: has started and not yet ended. Programs with no dates are
-      // mostly finished ones that were never dated, so they don't count.
-      active: !!f[PROGRAM_FIELDS.start] && f[PROGRAM_FIELDS.start] <= today && (!f[PROGRAM_FIELDS.end] || f[PROGRAM_FIELDS.end] >= today),
+      start: date(f[PROGRAM_FIELDS.start]),
+      end: date(f[PROGRAM_FIELDS.end]),
       weighted: Math.round((Number(f[PROGRAM_FIELDS.weighted]) || 0) * 100) / 100,
     }))
     .filter((p) => p.name && p.name.length <= 80 && !p.unlisted && !seen.has(p.name.toLowerCase()) && seen.add(p.name.toLowerCase()))
@@ -690,20 +717,68 @@ async function fetchPrograms() {
     .map(({ unlisted, ...p }) => p);
 }
 
-// Serves the cached list; refreshes in the background once it is stale, and
-// keeps serving the old list if Airtable is down.
+// The list lives in memory and in Postgres (so a restart or deploy serves it
+// at once) and is refreshed in the background every 15 minutes. Visitors
+// never wait on Airtable, except on a first boot with nothing stored yet.
+// Bump the key when the stored shape changes.
+const PROGRAMS_KEY = "programs:v1";
+const PROGRAMS_TTL = 15 * 60e3;
+const programsCache = { at: 0, list: null, pending: null, failures: 0, retryAt: 0 };
+let served = null; // programs() output: { list, day, out }
+
+function refreshPrograms() {
+  if (programsCache.pending) return programsCache.pending;
+  return (programsCache.pending = fetchPrograms()
+    .then(async (list) => {
+      Object.assign(programsCache, { at: Date.now(), list, failures: 0, retryAt: 0 });
+      served = null;
+      await sql`INSERT INTO cache (key, value, fetched_at) VALUES (${PROGRAMS_KEY}, ${JSON.stringify(list)}, ${programsCache.at})
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, fetched_at = EXCLUDED.fetched_at`.catch((err) =>
+        console.error("programs: store:", err.message),
+      );
+    })
+    .catch((err) => {
+      // Back off 30 s, 1, 2, 4 … minutes, at most the TTL; the old list stays up.
+      const n = ++programsCache.failures;
+      programsCache.retryAt = Date.now() + Math.min(PROGRAMS_TTL, 30e3 * 2 ** (n - 1));
+      console.error("programs:", err.message);
+    })
+    .finally(() => (programsCache.pending = null)));
+}
+
+const programsDue = () =>
+  Date.now() - programsCache.at >= PROGRAMS_TTL && Date.now() >= programsCache.retryAt;
+
+if (AIRTABLE_PAT) {
+  try {
+    const [row] = await sql`SELECT value, fetched_at FROM cache WHERE key = ${PROGRAMS_KEY}`;
+    if (row) Object.assign(programsCache, { list: JSON.parse(row.value), at: Number(row.fetched_at) });
+  } catch (err) {
+    console.error("programs: load:", err.message);
+  }
+  if (programsDue()) refreshPrograms();
+  setInterval(() => programsDue() && refreshPrograms(), 60e3).unref();
+}
+
+// The served list, with "active" worked out for today (start has passed, end
+// hasn't). Programs with no dates are mostly finished ones that were never
+// dated, so they don't count. Rebuilt when the list or the day changes.
 async function programs() {
   if (!AIRTABLE_PAT) return null;
-  const fresh = Date.now() - programsCache.at < PROGRAMS_TTL;
-  if (!fresh && !programsCache.pending)
-    programsCache.pending = fetchPrograms()
-      .then((list) => (programsCache = { at: Date.now(), list, pending: null }))
-      .catch((err) => {
-        console.error("programs:", err.message);
-        programsCache.pending = null;
-      });
-  if (!programsCache.list) await programsCache.pending;
-  return programsCache.list;
+  if (!programsCache.list) {
+    // Nothing stored yet: wait for the first fetch, but not forever.
+    if (Date.now() >= programsCache.retryAt) refreshPrograms();
+    if (programsCache.pending) await Promise.race([programsCache.pending, sleep(8e3)]);
+    if (!programsCache.list) return null;
+  }
+  const day = new Date().toISOString().slice(0, 10);
+  if (served?.list !== programsCache.list || served.day !== day)
+    served = {
+      list: programsCache.list,
+      day,
+      out: programsCache.list.map(({ start, end, ...p }) => ({ ...p, active: !!start && start <= day && (!end || end >= day) })),
+    };
+  return served.out;
 }
 
 // ---------- Rate limits ----------
@@ -794,7 +869,7 @@ const server = Bun.serve({
     if (pathname === "/api/programs") {
       const list = await programs();
       if (!list) return json({ error: "The program list isn't available right now." }, 503);
-      return Response.json({ programs: list }, { headers: { "Cache-Control": "public, max-age=300" } });
+      return Response.json({ programs: list }, { headers: { "Cache-Control": "public, max-age=300, stale-while-revalidate=86400" } });
     }
     const oneMatch = pathname.match(/^\/api\/reships\/(RS-[A-Z0-9]{6})$/);
     if (oneMatch) {
