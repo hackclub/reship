@@ -238,8 +238,23 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
   const firstOpen = () => QUESTIONS.find((q) => !answered[q]()) || "label";
 
   // ---------- Views ----------
+  // Switching between the dashboard and a flow eases the new one in, so
+  // opening a reship (or shipping one) never just snaps.
+  let entering = false;
   function view(name) {
+    const was = desk.dataset.view;
     desk.dataset.view = name;
+    if (was !== name && (name === "flow" || name === "home") && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      // A flow starts on a clean card: no stale page to slide away.
+      if (name === "flow") (entering = true), modal.replaceChildren();
+      $(desk, `.${name}`)?.animate(
+        [
+          { opacity: 0, transform: "translateY(14px) scale(0.985)", filter: "blur(4px)" },
+          { opacity: 1, transform: "none", filter: "blur(0)" },
+        ],
+        { duration: 480, easing: "cubic-bezier(0.16, 1, 0.3, 1)" },
+      );
+    }
     onLayout?.();
     if (name === "home") (afterLink = null), store.set(HAS_RESHIPS, reships.length > 0), renderHome();
     syncReset();
@@ -365,6 +380,17 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
   // A step gives a title and body; bind() wires its fields, next() overrides
   // where the primary button goes.
   const steps = {
+    // Everyone signs in before anything else, so the intro, the label and
+    // shipping all happen as someone Reship already knows.
+    signin: () => ({
+      title: "Sign in with Hack Club",
+      body: `<p>Reship keeps your labels and pays out your projects through your Hack Club account.</p>
+        <p class="modal-aside">You’ll sign in on Hack Club Auth, then come straight back here.</p>`,
+      primary: "Sign in",
+      back: false,
+      valid: () => true,
+      next: () => location.assign("/auth/login?next=/dashboard"),
+    }),
     guarantee: () => ({
       title: "Stuck in another program’s queue?",
       body: `<p>Bring the project here instead. We review it and fulfill your reward within <b>7 days</b> of you submitting.</p>`,
@@ -596,10 +622,12 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
         screenshot: r.screenshot ? r.screenshot.split("/").pop() : null,
       };
     saveShip();
-    who = null;
     loadSlots();
-    view("flow");
-    show("ship-who", { data: r });
+    // Ask Hack Club Auth first, so the card opens on the right page instead of
+    // a "checking" placeholder that jumps a moment later.
+    const go = () => (view("flow"), show("ship-who", { data: r }));
+    who = null;
+    Promise.race([loadWho(), new Promise((ok) => setTimeout(ok, 600))]).then(go);
   }
   const consent = (r) => {
     store.set("reship-ship-resume", r.id);
@@ -611,14 +639,14 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
 
   function shipWho(r) {
     const out = { title: "Your details from Hack Club", backAction: () => (r.status === "draft" ? view("home") : show("details", { dir: -1, data: r })) };
-    const why = `<p>Every project Reship pays out goes into Hack Club’s YSWS database with your name, email, mailing address and birthday. Reship reads them from ${hcaLink}, so they match your verified account.</p>`;
     if (!who)
       return { ...out, body: `<p class="modal-aside ht-wait">Checking your Hack Club account…</p>`, valid: () => false, bind: () => loadWho().then(() => current === "ship-who" && show("ship-who", { dir: 0, data: r })) };
     if (!who.identity || !who.fresh)
       return {
         ...out,
-        body: `${why}<p class="modal-aside">Hack Club Auth will ask you to share them with Reship, then bring you straight back. Your answers so far are saved.</p>`,
-        primary: "Continue with Hack Club",
+        title: "Confirm your shipping details",
+        body: `<p>To pay this out, Hack Club needs your mailing address and birthday alongside the project. You’re already signed in, so it’s one click on ${hcaLink} to share them, and you’re straight back here.</p>`,
+        primary: "Share details",
         valid: () => true,
         next: () => consent(r),
       };
@@ -1265,7 +1293,8 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
     });
 
     modal.classList.toggle("is-wide", !!s.wide);
-    swap(form, first ? 0 : dir);
+    swap(form, first || entering ? 0 : dir);
+    entering = false;
   }
 
   // Pages turn sideways: the old one slides out, the new one in.
@@ -1445,6 +1474,9 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
           return submit();
         }
         if (reships.length || hadReships) return view("home");
+      } else {
+        view("flow");
+        return show("signin");
       }
       view("flow");
       const started = QUESTIONS.some((q) => draft[q] != null);
