@@ -13,4 +13,4 @@ Submitting slop or entirely vibeslopped work to this program is a sure fire way 
 ## Experiment Notice
 Reship is being ran as a healthy positive-pressure fulfillment bounty alternative wo/ fines or strong-policy-enforcement wings. It is only guaranteed that two weeks (including the current batch) of a Reship Queue will run when one is announced.
 
-This is an experiment.
+this is also going to run at like 2-3 an hour
