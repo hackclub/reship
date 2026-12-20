@@ -23,6 +23,9 @@ const SCOPES = env.HCA_SCOPES || "openid profile email slack_id verification_sta
 const DIST = join(import.meta.dir, "..", "dist");
 const SECURE = PUBLIC_URL.startsWith("https://");
 // Slack IDs or Hack Club Auth subs allowed into /admin, comma-separated.
+// RESHIP_CLOSED=1 shuts onboarding for everyone but admins: the box opens
+// onto "Coming soon" and new labels and ships are refused.
+const CLOSED = /^(1|true|yes)$/i.test(env.RESHIP_CLOSED || "");
 const ADMINS = new Set((env.RESHIP_ADMINS || "").split(",").map((v) => v.trim()).filter(Boolean));
 // Program list: the YSWS Programs table of Hack Club's unified Airtable base.
 const AIRTABLE_PAT = env.AIRTABLE_PAT || "";
@@ -1038,9 +1041,9 @@ const server = Bun.serve({
     if (pathname === "/api/me") {
       const user = sessionOf(req);
       // Signed out is a normal state for the landing page, not an error.
-      if (!user) return json({ user: null });
+      if (!user) return json({ user: null, closed: CLOSED });
       const { exp, ...profile } = user;
-      return json({ user: { ...profile, admin: isAdmin(user) } });
+      return json({ user: { ...profile, admin: isAdmin(user) }, closed: CLOSED && !isAdmin(user) });
     }
     if (pathname === "/auth/hackatime") return hackatimeConnect(req);
     if (pathname === "/auth/hackatime/callback") return hackatimeCallback(req);
@@ -1081,12 +1084,14 @@ const server = Bun.serve({
         const [, id, what] = action;
         if (!what) return req.method === "DELETE" ? deleteReship(req, user, id) : json({ error: "Method not allowed" }, 405);
         if (req.method !== "POST") return json({ error: "Method not allowed" }, 405);
+        if (CLOSED && !isAdmin(user)) return json({ error: "Reship isn't open yet." }, 403);
         return what === "ship" ? shipReship(req, user, id) : linkHackatime(req, user, id);
       });
     if (pathname === "/api/reships")
       return signedIn(req, async (user) => {
         if (req.method === "GET") return json({ reships: await reshipsOf(user.sub) });
-        if (req.method === "POST") return createReship(req, user);
+        if (req.method === "POST")
+          return CLOSED && !isAdmin(user) ? json({ error: "Reship isn't open yet." }, 403) : createReship(req, user);
         return json({ error: "Method not allowed" }, 405);
       });
     if (pathname === "/api/admin" || pathname.startsWith("/api/admin/"))

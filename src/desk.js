@@ -208,7 +208,7 @@ function barcode(seed) {
   return `<svg class="sl-code" viewBox="0 0 ${x} 40" preserveAspectRatio="none" aria-hidden="true">${bars.join("")}</svg>`;
 }
 
-export function createDesk(desk, { getUser, onLayout, onEscape }) {
+export function createDesk(desk, { getUser, isClosed = () => false, onLayout, onEscape }) {
   const modal = $(desk, "#modal");
   let draft = store.get(DRAFT, {});
   let reships = [];
@@ -380,6 +380,16 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
   // A step gives a title and body; bind() wires its fields, next() overrides
   // where the primary button goes.
   const steps = {
+    // While onboarding is closed (RESHIP_CLOSED on the server), the box opens
+    // onto this and nothing else.
+    soon: () => ({
+      title: "Coming soon",
+      body: `<p>Reship isn’t open yet. We’re building it in the open, so you can follow along on GitHub.</p>`,
+      primary: "See it on GitHub",
+      back: false,
+      valid: () => true,
+      next: () => window.open("https://github.com/hackclub/reship", "_blank", "noopener"),
+    }),
     // Everyone signs in before anything else, so the intro, the label and
     // shipping all happen as someone Reship already knows.
     signin: () => ({
@@ -1428,7 +1438,7 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
   // seconds, or someone came Back from Hack Club Auth.
   const LOGIN = "/auth/login?next=/dashboard";
   const signInCard = () => {
-    if (getUser() || desk.dataset.view === "flow") return;
+    if (getUser() || isClosed() || desk.dataset.view === "flow") return;
     view("flow");
     show("signin");
   };
@@ -1467,6 +1477,10 @@ export function createDesk(desk, { getUser, onLayout, onEscape }) {
       if (getUser() && !prefetched) prefetched = fetchReships();
     },
     async open({ opened } = {}) {
+      if (isClosed()) {
+        view("flow");
+        return show("soon");
+      }
       loadPrograms();
       if (getUser()) {
         // Show nothing until we know where to go, never a flash of onboarding.

@@ -18,6 +18,7 @@ const TEAR_END = 0.32;
 const DESK_AT = 0.82;
 let scene = null,
   user = null,
+  closed = false,
   phase = "closed",
   timer = null,
   drag = null,
@@ -32,7 +33,7 @@ installDither();
 const signedIn = (async () => {
   try {
     const res = await fetch("/api/me", { credentials: "same-origin" });
-    ({ user } = res.ok ? await res.json() : { user: null });
+    ({ user, closed = false } = res.ok ? await res.json() : { user: null });
   } catch {
     user = null;
   }
@@ -104,7 +105,7 @@ function placeDesk() {
     height: `${r.height}px`,
   });
 }
-const deskView = createDesk(desk, { getUser: () => user, onLayout: placeDesk, onEscape: () => close() });
+const deskView = createDesk(desk, { getUser: () => user, isClosed: () => closed, onLayout: placeDesk, onEscape: () => close() });
 signedIn.then((ok) => ok && deskView.prefetch());
 
 // ---------- Inside the box: the work lamp follows the pointer ----------
