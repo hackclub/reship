@@ -10,7 +10,7 @@ export default defineConfig({
     // three.js is one lazy chunk by design.
     chunkSizeWarningLimit: 900,
     rollupOptions: {
-      input: { main: resolve(import.meta.dirname, "index.html"), admin: resolve(import.meta.dirname, "admin.html") },
+      input: { main: resolve(import.meta.dirname, "index.html"), admin: resolve(import.meta.dirname, "admin.html"), cancelled: resolve(import.meta.dirname, "cancelled.html") },
     },
   },
   server: {

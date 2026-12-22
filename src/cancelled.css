@@ -1,0 +1,162 @@
+/* Reship is cancelled: the closed box, crossed out, with a notice. */
+@font-face { font-family: Manrope; src: url("./assets/manrope-400.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: Manrope; src: url("./assets/manrope-800.woff2") format("woff2"); font-weight: 800; font-display: swap; }
+:root {
+  --ink: #171715;
+  --cream: #ece2ca;
+  --orange: #f25320;
+  --muted: #bcb6a6;
+  --red: #d8261c;
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+  font-family: Manrope, Arial, sans-serif;
+  color: var(--cream);
+  background: var(--ink);
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body { margin: 0; overflow: hidden; }
+::selection { background: var(--red); color: var(--cream); }
+.defs { position: absolute; width: 0; height: 0; }
+
+/* The box lid, same cardboard and print as the landing page, but grey and dead. */
+.box {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  background: #20201c;
+}
+.box::before,
+.box::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+.box::before {
+  background: url("./assets/cardboard.webp") center / 700px;
+  filter: saturate(0.35) brightness(0.72);
+}
+.box::after {
+  z-index: 1;
+  pointer-events: none;
+  background: radial-gradient(ellipse at 40% 40%, transparent 30%, #0009 100%);
+}
+.print {
+  position: absolute;
+  left: 25%;
+  top: -37%;
+  font-size: clamp(320px, 64vw, 1000px);
+  font-weight: 800;
+  line-height: 0.77;
+  letter-spacing: -0.04em;
+  transform: rotate(-13deg);
+  color: #e9dfc5;
+  filter: brightness(0.62);
+  user-select: none;
+}
+.tape {
+  position: absolute;
+  width: 140%;
+  left: -20%;
+  box-shadow: 0 12px 25px #0008;
+}
+/* The original orange seal, still on. */
+.tape-sealed {
+  height: 13%;
+  top: 45%;
+  transform: rotate(-19deg);
+  background: var(--orange) url("./assets/tape.webp") center / 350px;
+  filter: saturate(0.55) brightness(0.62);
+}
+/* Taped over it the other way: a black strip that voids the box. */
+.tape-void {
+  z-index: 2;
+  height: 11%;
+  top: 44%;
+  transform: rotate(16deg);
+  display: flex;
+  align-items: center;
+  background: #121210;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.tape-void span {
+  font-size: clamp(22px, 3.4vw, 48px);
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--red);
+  padding-left: 2%;
+}
+
+/* The rubber stamp, the one thing on this page that isn't the box's colours. */
+.stamp {
+  position: absolute;
+  z-index: 3;
+  right: 7%;
+  top: 11%;
+  padding: 0.12em 0.36em 0.08em;
+  font-size: clamp(52px, 9vw, 132px);
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  line-height: 1;
+  text-transform: uppercase;
+  color: var(--red);
+  border: 0.07em solid currentColor;
+  border-radius: 0.12em;
+  box-shadow: inset 0 0 0 0.04em #0000, inset 0 0 0 0.08em currentColor;
+  transform: rotate(-11deg);
+  filter: url(#rough);
+  opacity: 0.94;
+  animation: stamp 520ms 250ms var(--ease) both;
+}
+@keyframes stamp {
+  from { opacity: 0; transform: rotate(-11deg) scale(1.6); }
+  60% { opacity: 0.94; }
+  to { opacity: 0.94; transform: rotate(-11deg) scale(1); }
+}
+
+/* The notice. */
+.note {
+  position: fixed;
+  z-index: 4;
+  left: clamp(20px, 6vw, 88px);
+  bottom: clamp(20px, 8vh, 96px);
+  width: min(460px, calc(100% - 40px));
+  padding: 26px 28px 28px;
+  background: #171715ee;
+  border-top: 4px solid var(--red);
+  box-shadow: 0 24px 60px #000a;
+  animation: rise 640ms 600ms var(--ease) both;
+}
+@keyframes rise { from { opacity: 0; transform: translateY(16px); } }
+.logo { display: block; width: 116px; height: auto; margin-bottom: 22px; filter: grayscale(1) brightness(0.9); }
+h1 { margin: 0 0 10px; font-size: clamp(30px, 4vw, 40px); font-weight: 800; letter-spacing: -0.02em; line-height: 1.05; }
+p { margin: 0 0 24px; font-size: 16px; line-height: 1.55; color: var(--muted); max-width: 38ch; }
+.go {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 18px;
+  font-weight: 800;
+  font-size: 15px;
+  color: var(--ink);
+  background: var(--cream);
+  text-decoration: none;
+  transition: background 0.2s;
+}
+.go svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2.4; transition: transform 0.25s var(--ease); }
+.go:hover { background: #fff8e6; }
+.go:hover svg { transform: translateX(3px); }
+.go:focus-visible { outline: 2px solid var(--cream); outline-offset: 4px; }
+
+@media (max-width: 650px) {
+  .print { left: 8%; top: -12%; font-size: 300px; }
+  .tape-sealed { top: 30%; height: 9%; }
+  .tape-void { top: 29%; height: 8%; }
+  .stamp { right: auto; left: 8%; top: 7%; font-size: 48px; }
+  .note { left: 16px; right: 16px; bottom: 16px; width: auto; padding: 22px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .stamp, .note { animation: none; }
+}

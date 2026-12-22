@@ -25,7 +25,10 @@ const SECURE = PUBLIC_URL.startsWith("https://");
 // Slack IDs or Hack Club Auth subs allowed into /admin, comma-separated.
 // RESHIP_CLOSED=1 shuts onboarding for everyone but admins: the box opens
 // onto "Coming soon" and new labels and ships are refused.
-const CLOSED = /^(1|true|yes)$/i.test(env.RESHIP_CLOSED || "");
+// RESHIP_CANCELLED=1 goes further: everyone but admins gets the "Reship is
+// cancelled" page instead of the box, and the API stays shut as when closed.
+const CANCELLED = /^(1|true|yes)$/i.test(env.RESHIP_CANCELLED || "");
+const CLOSED = CANCELLED || /^(1|true|yes)$/i.test(env.RESHIP_CLOSED || "");
 const ADMINS = new Set((env.RESHIP_ADMINS || "").split(",").map((v) => v.trim()).filter(Boolean));
 // Program list: the YSWS Programs table of Hack Club's unified Airtable base.
 const AIRTABLE_PAT = env.AIRTABLE_PAT || "";
@@ -1103,6 +1106,8 @@ const server = Bun.serve({
       if (!isAdmin(user)) return page("Not for you", "This page is for Reship's reviewers. Your Slack ID isn't on the list.", 403);
       return serveFile("/admin.html");
     }
+    if (CANCELLED && (pathname === "/" || pathname === "/index.html" || pathname.startsWith("/dashboard")) && !isAdmin(sessionOf(req)))
+      return serveFile("/cancelled.html");
     if (pathname === "/dashboard" || pathname === "/dashboard/") {
       if (!sessionOf(req)) return redirect("/auth/login");
       // Same page as the landing: it opens straight into the box.
