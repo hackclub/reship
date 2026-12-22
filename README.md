@@ -1,3 +1,8 @@
+<img src="docs/cancelled-banner.jpg" alt="Reship is cancelled. Postponed indefinitely. It isn't taking projects." width="100%" />
+
+> [!CAUTION]
+> **Reship is cancelled and postponed indefinitely.** It isn't taking projects, and there's no date for it to come back. The rest of this README describes how it was meant to run.
+
 # Reship
 Reship is **not** a typical Hack Club Program. This will not be visible on the Programs page - so if you found this - hello!
 
